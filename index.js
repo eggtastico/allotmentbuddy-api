@@ -2,6 +2,7 @@ require('dotenv').config();
 const path = require('node:path');
 const express = require('express');
 const { guideKey, createGuideCache, createUserCap } = require('./ai-budget');
+const { catalogue, summarisePlots } = require('./connector');
 
 const app = express();
 app.use(express.json({ limit: '20mb' }));
@@ -596,6 +597,57 @@ app.post('/api/lookup-barcode', requireAuth, async (req, res) => {
     console.error('[lookup-barcode] Error:', err.message);
     res.status(500).json({ error: 'Lookup failed. Please try again.' });
   }
+});
+
+// ── AI connector: a user's own plot, via their personal connect code ─────────
+// The code is not a Supabase session — it resolves to the owner's plots through
+// the ab_plot_by_connect_token security-definer function, called with the anon
+// key. So this path has its own guard, separate from requireAuth.
+async function fetchPlotsByCode(code) {
+  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/ab_plot_by_connect_token`, {
+    method: 'POST',
+    headers: {
+      apikey: SUPABASE_ANON_KEY,
+      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
+      'content-type': 'application/json',
+    },
+    body: JSON.stringify({ p_token: code }),
+  });
+  if (!r.ok) throw new Error(`rpc ${r.status}`);
+  return r.json(); // { plots: [...] } for a valid code, or null for an unknown one
+}
+
+async function requireConnectCode(req, res, next) {
+  const auth = req.headers.authorization || '';
+  const code = (auth.startsWith('Bearer ') ? auth.slice(7) : (req.query.code || '')).trim();
+  if (!code) {
+    return res.status(401).json({ error: 'Add your Allotment Buddy connect code — generate one in the app, on the You tab.' });
+  }
+  try {
+    const data = await fetchPlotsByCode(code);
+    if (!data || !Array.isArray(data.plots)) {
+      return res.status(401).json({ error: 'That connect code is not valid, or it has been revoked. Generate a fresh one in the app.' });
+    }
+    req.plots = data.plots;
+    next();
+  } catch (err) {
+    console.error('[connector] code check failed:', err.message);
+    res.status(502).json({ error: 'Could not reach Allotment Buddy right now. Please try again.' });
+  }
+}
+
+// Confirm a code works and name the plots it reaches (handy while setting up).
+app.get('/api/connector/ping', requireConnectCode, (req, res) => {
+  res.json({ ok: true, plots: req.plots.map((p) => p.name || 'My plot') });
+});
+
+// The user's own plot(s), read-only: beds, crops (named, with a rough status),
+// and the crops likely ready to harvest now.
+app.get('/api/connector/plot', requireConnectCode, (req, res) => {
+  res.json({
+    attribution: 'Your Allotment Buddy plot (https://appsabaloo.com/allotment/). Read-only; a rough guide, not a record.',
+    ...summarisePlots(req.plots, catalogue()),
+  });
 });
 
 // ── Error handling ────────────────────────────────────────────────────────
