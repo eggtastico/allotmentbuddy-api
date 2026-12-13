@@ -34,8 +34,37 @@ function providerError(status, bodyText, byo) {
   return e;
 }
 
-async function postJson(url, headers, body) {
-  return fetch(url, { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify(body) });
+// How long one call to a provider may take, start to finish. Free models now and
+// then hang rather than fail; without a limit the request waits until nginx cuts
+// it off at 60s, and the fallback never runs. The shared pool sets a shorter
+// limit (ai.timeoutMs) so both attempts fit inside nginx's 60s.
+const DEFAULT_TIMEOUT_MS = 55000;
+
+/** POST JSON to a provider and return the parsed reply, or throw with a status. */
+async function post(ai, url, headers, body) {
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), ai.timeoutMs || DEFAULT_TIMEOUT_MS);
+  try {
+    const r = await fetch(url, {
+      method: 'POST',
+      signal: ac.signal,
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    });
+    const text = await r.text();
+    if (!r.ok) throw providerError(r.status, text, ai.byo);
+    return JSON.parse(text);
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      const e = new Error('The AI model took too long to answer.');
+      e.status = 504;
+      e.byo = ai.byo;
+      throw e;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -45,26 +74,22 @@ async function postJson(url, headers, body) {
  */
 async function chatOnce(ai, { system, messages, maxTokens = 4000, temperature }) {
   if (ai.provider === 'anthropic') {
-    const r = await postJson(`${ANTHROPIC_BASE}/messages`, { 'x-api-key': ai.key, 'anthropic-version': ANTHROPIC_VERSION }, {
+    const data = await post(ai, `${ANTHROPIC_BASE}/messages`, { 'x-api-key': ai.key, 'anthropic-version': ANTHROPIC_VERSION }, {
       model: ai.model || ANTHROPIC_DEFAULT,
       max_tokens: maxTokens,
       ...(system ? { system } : {}),
       ...(temperature != null ? { temperature } : {}),
       messages: messages.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
     });
-    if (!r.ok) throw providerError(r.status, await r.text(), ai.byo);
-    const data = await r.json();
     return (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('') || '';
   }
   // OpenRouter (shared or BYO)
-  const r = await postJson(`${OR_BASE}/chat/completions`, { Authorization: `Bearer ${ai.key}` }, {
+  const data = await post(ai, `${OR_BASE}/chat/completions`, { Authorization: `Bearer ${ai.key}` }, {
     ...(ai.model ? { model: ai.model } : { models: ai.models }),
     messages: system ? [{ role: 'system', content: system }, ...messages] : messages,
     ...(temperature != null ? { temperature } : {}),
     max_tokens: maxTokens,
   });
-  if (!r.ok) throw providerError(r.status, await r.text(), ai.byo);
-  const data = await r.json();
   return data.choices?.[0]?.message?.content || '';
 }
 
@@ -74,7 +99,7 @@ async function chatOnce(ai, { system, messages, maxTokens = 4000, temperature })
  */
 async function visionOnce(ai, { prompt, image, maxTokens = 4000 }) {
   if (ai.provider === 'anthropic') {
-    const r = await postJson(`${ANTHROPIC_BASE}/messages`, { 'x-api-key': ai.key, 'anthropic-version': ANTHROPIC_VERSION }, {
+    const data = await post(ai, `${ANTHROPIC_BASE}/messages`, { 'x-api-key': ai.key, 'anthropic-version': ANTHROPIC_VERSION }, {
       model: ai.model || ANTHROPIC_DEFAULT,
       max_tokens: maxTokens,
       messages: [{
@@ -85,11 +110,9 @@ async function visionOnce(ai, { prompt, image, maxTokens = 4000 }) {
         ],
       }],
     });
-    if (!r.ok) throw providerError(r.status, await r.text(), ai.byo);
-    const data = await r.json();
     return (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('') || '';
   }
-  const r = await postJson(`${OR_BASE}/chat/completions`, { Authorization: `Bearer ${ai.key}` }, {
+  const data = await post(ai, `${OR_BASE}/chat/completions`, { Authorization: `Bearer ${ai.key}` }, {
     ...(ai.model ? { model: ai.model } : { models: ai.models }),
     messages: [{
       role: 'user',
@@ -100,8 +123,6 @@ async function visionOnce(ai, { prompt, image, maxTokens = 4000 }) {
     }],
     max_tokens: maxTokens,
   });
-  if (!r.ok) throw providerError(r.status, await r.text(), ai.byo);
-  const data = await r.json();
   return data.choices?.[0]?.message?.content || '';
 }
 
@@ -138,6 +159,9 @@ function sendAiError(res, err) {
   }
   if (err.status === 429) {
     return res.status(429).json({ error: byo ? 'Your AI key is rate-limited or out of credit. Try later or top it up.' : 'The free AI models are busy or today’s limit has been reached. Try again later.' });
+  }
+  if (err.status === 504) {
+    return res.status(503).json({ error: byo ? 'Your AI provider took too long to answer. Try again.' : 'The free AI is slow right now. Try again in a minute.' });
   }
   if (err.status === 400 || err.status === 404) {
     return res.status(400).json({ error: byo ? `Your AI provider refused that request${err.message ? ': ' + err.message : ''}. Check your model name in AI engine.` : 'The AI request was refused.' });

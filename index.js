@@ -56,8 +56,9 @@ function resolveAi(req, kind) {
     return { byo: true, provider: byo.provider, key: byo.key, model: byo.model, models: byo.provider === 'openrouter' ? models : undefined };
   }
   // The shared pool falls back to OpenRouter's free-model router when our list
-  // is busy (see withFallback in ai-provider.js).
-  return { byo: false, provider: 'openrouter', key: OPENROUTER_API_KEY, models, fallbackModel: 'openrouter/free' };
+  // is busy (see withFallback in ai-provider.js). 24s an attempt keeps both
+  // attempts, and the pause between them, inside nginx's 60s.
+  return { byo: false, provider: 'openrouter', key: OPENROUTER_API_KEY, models, fallbackModel: 'openrouter/free', timeoutMs: 24000 };
 }
 
 // ── Health check ──────────────────────────────────────────────────────────

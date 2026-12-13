@@ -128,6 +128,37 @@ test('an empty answer also falls back; a bad request and a BYO config do not', a
   assert.equal(calls.length, 1);
 });
 
+test('a model that hangs is abandoned at the time limit and the fallback answers', async () => {
+  const calls = [];
+  global.fetch = (url, opts) => {
+    calls.push(JSON.parse(opts.body));
+    if (calls.length === 1) {
+      // First model never answers until aborted.
+      return new Promise((_, reject) => opts.signal.addEventListener('abort', () => {
+        const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+      }));
+    }
+    return Promise.resolve({ ok: true, status: 200, text: async () => JSON.stringify({ choices: [{ message: { content: 'rescued' } }] }) });
+  };
+  const out = await callChat({ provider: 'openrouter', key: 'k', models: ['slow'], fallbackModel: 'openrouter/free', timeoutMs: 50 },
+    { messages: [{ role: 'user', content: 'q' }] });
+  assert.equal(out, 'rescued');
+  assert.equal(calls[1].model, 'openrouter/free');
+
+  // With no fallback, a hang surfaces as a 504 that sendAiError turns into a clear message.
+  global.fetch = (url, opts) => new Promise((_, reject) => opts.signal.addEventListener('abort', () => {
+    const e = new Error('aborted'); e.name = 'AbortError'; reject(e);
+  }));
+  let caught;
+  await callChat({ provider: 'openrouter', key: 'k', models: ['slow'], timeoutMs: 50 }, { messages: [{ role: 'user', content: 'q' }] })
+    .catch((e) => { caught = e; });
+  assert.equal(caught.status, 504);
+  let status, payload;
+  sendAiError({ status(s) { status = s; return this; }, json(p) { payload = p; } }, caught);
+  assert.equal(status, 503);
+  assert.match(payload.error, /slow/);
+});
+
 test('a non-ok response throws with the status, and sendAiError maps it', async () => {
   stubFetch({ ok: false, status: 401, json: { error: { message: 'bad key' } } });
   await assert.rejects(
