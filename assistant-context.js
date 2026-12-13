@@ -74,6 +74,75 @@ function referenceLine(rec) {
   return `- ${rec.name}: ${parts.join('; ')}`;
 }
 
+// ── The gardener's own records ──────────────────────────────────────────────
+// What they've got and what has happened: seed packets, what each bed grew in
+// past seasons, harvests, problems and journal notes. Lets the assistant answer
+// "what can I sow from what I've got?" or "why did the beans do badly?".
+const DAY_MS = 86400000;
+const pretty = (g) => String(g || '').replace(/[-_]/g, ' ');
+
+function recordLines(plot, records, now) {
+  const out = [];
+  const r = records && typeof records === 'object' ? records : {};
+
+  const seeds = list(r.seeds, 30);
+  if (seeds.length) {
+    out.push('');
+    out.push('SEED PACKETS THEY HAVE (soonest to expire first):');
+    for (const sd of seeds) {
+      const expiry = sd.expiry ? Date.parse(sd.expiry) : NaN;
+      const when = Number.isFinite(expiry)
+        ? (expiry < now ? `EXPIRED ${sd.expiry}` : `use by ${sd.expiry}${expiry - now < 180 * DAY_MS ? ' (soon)' : ''}`)
+        : 'no use-by date';
+      out.push(`- ${clip(sd.name, 40)}${sd.variety ? ` '${clip(sd.variety, 40)}'` : ''}${sd.qty ? ` ×${sd.qty}` : ''}, ${when}`);
+    }
+  }
+
+  const past = [];
+  for (const b of Array.isArray(plot.beds) ? plot.beds : []) {
+    const h = Array.isArray(b.rotationHistory) ? b.rotationHistory : [];
+    if (!h.length) continue;
+    const years = [...h].sort((a, c) => c.year - a.year).slice(0, 4).map((e) => `${e.year} ${pretty(e.group)}`);
+    past.push(`- ${clip(b.name || 'Unnamed bed', 50)}: ${years.join(', ')}`);
+  }
+  if (past.length) {
+    out.push('');
+    out.push('PAST SEASONS (crop family each bed grew; use for rotation):');
+    out.push(...past.slice(0, 30));
+  }
+
+  const harvests = list(r.harvests, 15);
+  if (harvests.length) {
+    out.push('');
+    out.push('HARVESTS LOGGED (last 12 months, per crop):');
+    for (const h of harvests) {
+      const bits = [`${h.times} pick${h.times === 1 ? '' : 's'}`];
+      if (h.kg) bits.push(`${h.kg} kg`);
+      if (h.count) bits.push(`${h.count} items`);
+      if (h.quality) bits.push(`quality ${h.quality}/5`);
+      if (h.last) bits.push(`last ${h.last}`);
+      out.push(`- ${clip(h.crop, 40)}: ${bits.join(', ')}${h.note ? ` — "${clip(h.note, 100)}"` : ''}`);
+    }
+  }
+
+  const pests = list(r.pests, 10);
+  if (pests.length) {
+    out.push('');
+    out.push('PROBLEMS THEY LOGGED (newest first):');
+    for (const pl of pests) {
+      out.push(`- ${pl.date}: ${clip(pl.problem, 50)}${pl.crop ? ` on ${clip(pl.crop, 30)}` : ''} (${pl.severity}${pl.resolved ? ', resolved' : ', ongoing'})${pl.treatment ? `; treated with ${clip(pl.treatment, 60)}` : ''}${pl.note ? ` — "${clip(pl.note, 90)}"` : ''}`);
+    }
+  }
+
+  const notes = list(r.journal, 6);
+  if (notes.length) {
+    out.push('');
+    out.push('JOURNAL (their latest notes):');
+    for (const j of notes) out.push(`- ${j.date ? `${j.date}: ` : ''}${clip(j.title, 60)}${j.notes ? ` — ${clip(j.notes, 160)}` : ''}`);
+  }
+  return out;
+}
+
 /**
  * The briefing text. `plot` is { name, settings, beds, plants } as the app holds it;
  * `extras` is what only the app knows; `question` is the latest user message.
@@ -114,6 +183,8 @@ function buildBriefing({ plot, extras = {}, question = '' }, cat, now = Date.now
   const alerts = list(extras.alerts, 6).map((a) => clip(a, 110));
   if (alerts.length) lines.push(`TODAY'S ALERTS: ${alerts.join('; ')}`);
 
+  lines.push(...recordLines(plot, extras.records, now));
+
   // Allotment Buddy's month-by-month guide — the general rhythm of a UK plot this
   // month. Check this first for seasonal advice, then tailor it to the beds above.
   const mg = extras.monthGuide;
@@ -131,6 +202,9 @@ function buildBriefing({ plot, extras = {}, question = '' }, cat, now = Date.now
   const add = (rec) => { if (rec && !ids.has(rec.id) && ref.length < MAX_REFERENCE_CROPS) { ids.add(rec.id); ref.push(rec); } };
   for (const rec of cropsMentioned(question, cat)) add(rec);
   for (const pl of Array.isArray(plot.plants) ? plot.plants : []) add(cat.get(pl.plantId));
+  // Then crops they hold seed for, so "what can I sow?" is answered from the app's dates.
+  const seedNames = list(extras.records && extras.records.seeds, 30).map((sd) => sd.name).join(', ');
+  for (const rec of cropsMentioned(seedNames, cat)) add(rec);
   if (ref.length) {
     lines.push('');
     lines.push('CROP REFERENCE (Allotment Buddy\'s own data — treat as correct):');

@@ -104,3 +104,39 @@ test('no problems block when crops carry none', () => {
   const text = buildBriefing({ plot: { name: 'P', settings: {}, beds: [], plants: [{ id: 'x', plantId: 'strawberry' }] }, question: '' }, cat, now);
   assert.doesNotMatch(text, /COMMON PROBLEMS TO WATCH/);
 });
+
+test("the gardener's records: seeds by use-by, past seasons, harvests, problems and notes", () => {
+  const withHistory = { ...plot, beds: [{ ...plot.beds[0], rotationHistory: [{ year: 2025, group: 'legumes' }, { year: 2026, group: 'solanaceae' }] }] };
+  const text = buildBriefing({
+    plot: withHistory,
+    extras: {
+      records: {
+        seeds: [
+          { name: 'Broad Bean', variety: 'Aquadulce', qty: 1, expiry: '2026-06-30' },
+          { name: 'Garlic', qty: 2, expiry: '2027-03-01' },
+          { name: 'Mystery packet' },
+        ],
+        harvests: [{ crop: 'Tomato', times: 6, kg: 4.2, quality: 3, last: '2026-09-20', note: 'split after heavy rain' }],
+        pests: [{ date: '2026-08-02', problem: 'Blight', crop: 'Tomato', severity: 'high', resolved: false, treatment: 'removed leaves' }],
+        journal: [{ date: '2026-11-30', title: 'Dug in manure', notes: 'Bed 1 only' }],
+      },
+    },
+    question: 'What can I sow?',
+  }, cat, now);
+  assert.match(text, /SEED PACKETS THEY HAVE \(soonest to expire first\):/);
+  assert.match(text, /- Broad Bean 'Aquadulce' ×1, EXPIRED 2026-06-30/);
+  assert.match(text, /- Garlic ×2, use by 2027-03-01 \(soon\)/);
+  assert.match(text, /- Mystery packet, no use-by date/);
+  assert.match(text, /PAST SEASONS[^\n]*\n- Tomatoes: 2026 solanaceae, 2025 legumes/);
+  assert.match(text, /- Tomato: 6 picks, 4\.2 kg, quality 3\/5, last 2026-09-20 — "split after heavy rain"/);
+  assert.match(text, /- 2026-08-02: Blight on Tomato \(high, ongoing\); treated with removed leaves/);
+  assert.match(text, /- 2026-11-30: Dug in manure — Bed 1 only/);
+  // Crops they hold seed for are grounded in the crop reference too.
+  assert.match(text, /- Broad Bean: sow outdoors Oct-Nov, Feb-Apr/);
+  assert.match(text, /- Garlic: sow outdoors Oct-Dec/);
+});
+
+test('no records, no record sections', () => {
+  const text = buildBriefing({ plot, extras: {}, question: '' }, cat, now);
+  assert.doesNotMatch(text, /SEED PACKETS|PAST SEASONS|HARVESTS LOGGED|PROBLEMS THEY LOGGED|JOURNAL/);
+});
