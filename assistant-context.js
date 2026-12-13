@@ -1,0 +1,121 @@
+// What the garden assistant is told about the gardener's plot, and the crop facts
+// it should rely on. The app sends its live plot plus what only it knows
+// (weather, frost dates, this week's jobs); this turns that into a compact
+// plain-text briefing. Plain text rather than JSON: it is shorter, and free
+// models read it more reliably.
+//
+// Grounding: the crops in the plot, plus any the gardener names in their latest
+// message, get their reference facts from the plant catalogue, so sowing months,
+// spacing and companions come from Allotment Buddy's own data rather than the
+// model's memory.
+const { summarisePlots } = require('./connector');
+
+const MAX_REFERENCE_CROPS = 18;
+const MAX_LIST = 12;
+
+const clip = (s, n) => {
+  const t = String(s ?? '').replace(/\s+/g, ' ').trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+};
+const list = (xs, n = MAX_LIST) => (Array.isArray(xs) ? xs.filter(Boolean).slice(0, n) : []);
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** "04-17" → "17 Apr"; anything else passes through. */
+function monthDay(md) {
+  const m = /^(\d{2})-(\d{2})$/.exec(String(md || ''));
+  return m ? `${Number(m[2])} ${MONTHS[Number(m[1]) - 1]}` : md;
+}
+
+/** Catalogue records for crop names or ids that appear in free text. */
+function cropsMentioned(text, cat) {
+  const t = ` ${String(text || '').toLowerCase().replace(/[^a-z0-9\s-]/g, ' ')} `;
+  if (t.trim() === '') return [];
+  const hits = [];
+  for (const rec of cat.values()) {
+    const name = rec.name.toLowerCase();
+    const forms = new Set([name, rec.id.replace(/-/g, ' ')]);
+    // plurals: tomato → tomatoes, bean → beans, strawberry → strawberries
+    for (const f of [...forms]) {
+      forms.add(`${f}s`);
+      forms.add(`${f}es`);
+      if (f.endsWith('y')) forms.add(`${f.slice(0, -1)}ies`);
+    }
+    if ([...forms].some((f) => f.length > 2 && t.includes(` ${f} `))) hits.push(rec);
+  }
+  return hits;
+}
+
+/** One reference line per crop: the facts the assistant should treat as true. */
+function referenceLine(rec) {
+  const parts = [];
+  if (rec.sowIndoors) parts.push(`sow indoors ${rec.sowIndoors}`);
+  if (rec.sowOutdoors) parts.push(`sow outdoors ${rec.sowOutdoors}`);
+  if (rec.harvest) parts.push(`harvest ${rec.harvest}`);
+  if (rec.daysToHarvest) parts.push(`~${rec.daysToHarvest} days to harvest`);
+  if (rec.spacingCm) parts.push(`spacing ${rec.spacingCm}cm`);
+  if (rec.frostHardiness) parts.push(rec.frostHardiness);
+  if (rec.sunPreference) parts.push(`sun: ${rec.sunPreference}`);
+  if (rec.rotationGroupLabel) parts.push(`rotation: ${rec.rotationGroupLabel}`);
+  const good = list(rec.companions, 6).map((c) => c.name);
+  if (good.length) parts.push(`grows well with ${good.join(', ')}`);
+  const bad = list(rec.enemies, 4).map((e) => (e.reason ? `${e.name} (${clip(e.reason, 70)})` : e.name));
+  if (bad.length) parts.push(`keep away from ${bad.join('; ')}`);
+  if (rec.tips) parts.push(`tip: ${clip(rec.tips, 160)}`);
+  return `- ${rec.name}: ${parts.join('; ')}`;
+}
+
+/**
+ * The briefing text. `plot` is { name, settings, beds, plants } as the app holds it;
+ * `extras` is what only the app knows; `question` is the latest user message.
+ */
+function buildBriefing({ plot, extras = {}, question = '' }, cat, now = Date.now()) {
+  const lines = [];
+  const today = new Date(now);
+  lines.push(`TODAY: ${today.toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Europe/London' })}`);
+
+  const s = summarisePlots([plot], cat, now);
+  const p = s.plots[0];
+  lines.push(`PLOT: "${clip(p.name, 60)}"${p.size ? `, ${p.size}` : ''}, ${p.bedCount} beds, ${p.cropCount} plantings`);
+  const where = extras.location || p.location;
+  lines.push(where ? `LOCATION: ${clip(where, 100)}` : 'LOCATION: not set (assume southern England)');
+
+  if (extras.weather) {
+    const w = extras.weather;
+    lines.push(`WEATHER NOW: ${w.temp}°C, ${clip(w.condition, 40)}${w.wind != null ? `, wind ${w.wind} km/h` : ''}`);
+  }
+  const days = list(extras.forecast, 4);
+  if (days.length) {
+    lines.push(`NEXT DAYS: ${days.map((d) => `${d.date} ${clip(d.condition, 24)} ${d.min}–${d.max}°C rain ${d.precip}%`).join(' | ')}`);
+  }
+  if (extras.frost && (extras.frost.last || extras.frost.first)) {
+    lines.push(`FROST (this plot): last spring frost about ${monthDay(extras.frost.last) || 'n/a'}, first autumn frost about ${monthDay(extras.frost.first) || 'n/a'}`);
+  }
+
+  lines.push('BEDS AND CROPS:');
+  if (!p.beds.length) lines.push('- (nothing planted yet)');
+  for (const b of p.beds.slice(0, 40)) {
+    const crops = b.crops.map((c) => `${c.crop} ×${c.quantity} (${c.status}${c.plantedFrom ? `, in since ${c.plantedFrom}` : ''})`);
+    lines.push(`- ${clip(b.bed, 50)}: ${crops.join(', ')}`);
+  }
+  if (s.readyToHarvest.length) lines.push(`LIKELY READY TO HARVEST: ${s.readyToHarvest.join(', ')}`);
+
+  const jobs = list(extras.tasks).map((t) => clip(t, 90));
+  if (jobs.length) lines.push(`THIS WEEK'S JOBS (from the app): ${jobs.join('; ')}`);
+  const alerts = list(extras.alerts, 6).map((a) => clip(a, 110));
+  if (alerts.length) lines.push(`TODAY'S ALERTS: ${alerts.join('; ')}`);
+
+  // Grounding: crops in the plot first, then any named in the question.
+  const ids = new Set();
+  const ref = [];
+  const add = (rec) => { if (rec && !ids.has(rec.id) && ref.length < MAX_REFERENCE_CROPS) { ids.add(rec.id); ref.push(rec); } };
+  for (const rec of cropsMentioned(question, cat)) add(rec);
+  for (const pl of Array.isArray(plot.plants) ? plot.plants : []) add(cat.get(pl.plantId));
+  if (ref.length) {
+    lines.push('');
+    lines.push('CROP REFERENCE (Allotment Buddy\'s own data — treat as correct):');
+    for (const rec of ref) lines.push(referenceLine(rec));
+  }
+  return lines.join('\n');
+}
+
+module.exports = { buildBriefing, cropsMentioned, referenceLine, monthDay };

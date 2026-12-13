@@ -151,22 +151,131 @@ const callChat = (ai, args) => withFallback(chatOnce, ai, args);
 /** A vision completion, with one fallback attempt when the config allows it. */
 const callVision = (ai, args) => withFallback(visionOnce, ai, args);
 
-/** Translate a provider error into an Express response. */
-function sendAiError(res, err) {
-  const byo = err.byo;
-  if (err.status === 401 || err.status === 403) {
-    return res.status(401).json({ error: byo ? 'Your AI key was rejected. Check it in the app under AI engine.' : 'The AI service rejected our request.' });
+// ── Streaming ────────────────────────────────────────────────────────────────
+// The reply is passed to onText piece by piece as it is written, so the user
+// sees words within a second or two, and a long answer never meets nginx's 60s
+// limit (that only cuts off a connection that has gone quiet).
+//
+// Two deadlines: ai.timeoutMs for the model to produce anything at all, then
+// STREAM_IDLE_MS of silence between pieces. OpenRouter's ": PROCESSING" keep-
+// alives don't count as progress, or a stuck model would never time out.
+const STREAM_IDLE_MS = 30000;
+
+async function streamOnce(ai, { system, messages, maxTokens = 4000, temperature }, onText, outer) {
+  if (ai.provider === 'anthropic') {
+    // A user's own Anthropic key: one non-streamed answer, passed on whole.
+    const text = await chatOnce(ai, { system, messages, maxTokens, temperature });
+    if (text) onText(text);
+    return text;
   }
-  if (err.status === 429) {
-    return res.status(429).json({ error: byo ? 'Your AI key is rate-limited or out of credit. Try later or top it up.' : 'The free AI models are busy or today’s limit has been reached. Try again later.' });
+  const ac = new AbortController();
+  const onOuterAbort = () => ac.abort();
+  if (outer) {
+    if (outer.aborted) ac.abort();
+    else outer.addEventListener('abort', onOuterAbort, { once: true });
   }
-  if (err.status === 504) {
-    return res.status(503).json({ error: byo ? 'Your AI provider took too long to answer. Try again.' : 'The free AI is slow right now. Try again in a minute.' });
+  let timer = setTimeout(() => ac.abort(), ai.timeoutMs || DEFAULT_TIMEOUT_MS);
+  const progress = () => { clearTimeout(timer); timer = setTimeout(() => ac.abort(), STREAM_IDLE_MS); };
+  let full = '';
+  try {
+    const r = await fetch(`${OR_BASE}/chat/completions`, {
+      method: 'POST',
+      signal: ac.signal,
+      headers: { 'content-type': 'application/json', Authorization: `Bearer ${ai.key}` },
+      body: JSON.stringify({
+        ...(ai.model ? { model: ai.model } : { models: ai.models }),
+        messages: system ? [{ role: 'system', content: system }, ...messages] : messages,
+        ...(temperature != null ? { temperature } : {}),
+        max_tokens: maxTokens,
+        stream: true,
+      }),
+    });
+    if (!r.ok) throw providerError(r.status, await r.text(), ai.byo);
+    const reader = r.body.getReader();
+    const decoder = new TextDecoder();
+    let buf = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let nl;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith('data:')) continue; // keep-alive comments and blank lines
+        const payload = line.slice(5).trim();
+        if (payload === '[DONE]') continue;
+        let chunk;
+        try { chunk = JSON.parse(payload); } catch { continue; }
+        if (chunk.error) throw providerError(Number(chunk.error.code) || 502, JSON.stringify(chunk), ai.byo);
+        progress(); // content or reasoning: the model is working
+        const piece = chunk.choices?.[0]?.delta?.content;
+        if (piece) { full += piece; onText(piece); }
+      }
+    }
+    return full;
+  } catch (err) {
+    if (err.name === 'AbortError') {
+      if (outer && outer.aborted) {
+        const e = new Error('The request was cancelled.');
+        e.cancelled = true;
+        throw e;
+      }
+      const e = new Error('The AI model took too long to answer.');
+      e.status = 504;
+      e.byo = ai.byo;
+      throw e;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    if (outer) outer.removeEventListener('abort', onOuterAbort);
   }
-  if (err.status === 400 || err.status === 404) {
-    return res.status(400).json({ error: byo ? `Your AI provider refused that request${err.message ? ': ' + err.message : ''}. Check your model name in AI engine.` : 'The AI request was refused.' });
-  }
-  return res.status(502).json({ error: byo ? 'Could not reach your AI provider right now. Try again.' : 'The AI service is unavailable right now. Try again later.' });
 }
 
-module.exports = { readByo, callChat, callVision, sendAiError, ANTHROPIC_DEFAULT };
+/**
+ * Stream a chat reply to onText. Falls back to ai.fallbackModel only while
+ * nothing has been shown yet — never switches models half-way through an answer.
+ * `signal` cancels the upstream call (e.g. the user closed the assistant).
+ */
+async function streamChat(ai, args, onText, signal) {
+  let shown = false;
+  const emit = (t) => { shown = true; onText(t); };
+  const fallback = () => streamOnce({ ...ai, model: ai.fallbackModel, models: undefined }, args, emit, signal);
+  let result;
+  try {
+    result = await streamOnce(ai, args, emit, signal);
+  } catch (err) {
+    if (err.cancelled || shown || !ai.fallbackModel || !RETRYABLE.has(err.status)) throw err;
+    await pause(1500);
+    return fallback();
+  }
+  if (!result && !shown && ai.fallbackModel) return fallback();
+  return result;
+}
+
+/** The status and user-facing message for a provider error. */
+function aiErrorReply(err) {
+  const byo = err.byo;
+  if (err.status === 401 || err.status === 403) {
+    return { status: 401, error: byo ? 'Your AI key was rejected. Check it in the app under AI engine.' : 'The AI service rejected our request.' };
+  }
+  if (err.status === 429) {
+    return { status: 429, error: byo ? 'Your AI key is rate-limited or out of credit. Try later or top it up.' : 'The free AI models are busy or today’s limit has been reached. Try again later.' };
+  }
+  if (err.status === 504) {
+    return { status: 503, error: byo ? 'Your AI provider took too long to answer. Try again.' : 'The free AI is slow right now. Try again in a minute.' };
+  }
+  if (err.status === 400 || err.status === 404) {
+    return { status: 400, error: byo ? `Your AI provider refused that request${err.message ? ': ' + err.message : ''}. Check your model name in AI engine.` : 'The AI request was refused.' };
+  }
+  return { status: 502, error: byo ? 'Could not reach your AI provider right now. Try again.' : 'The AI service is unavailable right now. Try again later.' };
+}
+
+/** Translate a provider error into an Express response. */
+function sendAiError(res, err) {
+  const { status, error } = aiErrorReply(err);
+  return res.status(status).json({ error });
+}
+
+module.exports = { readByo, callChat, callVision, streamChat, aiErrorReply, sendAiError, ANTHROPIC_DEFAULT };

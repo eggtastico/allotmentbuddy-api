@@ -172,3 +172,94 @@ test('a non-ok response throws with the status, and sendAiError maps it', async 
   assert.equal(status, 401);
   assert.match(payload.error, /key/i);
 });
+
+// ── Streaming ──────────────────────────────────────────────────────────────
+const { streamChat, aiErrorReply } = require('./ai-provider');
+
+// An SSE body delivered in awkward chunks (split mid-line), like the real thing.
+function sseResponse(lines, { splitAt = 7 } = {}) {
+  const text = lines.join('\n') + '\n';
+  const enc = new TextEncoder();
+  const parts = [];
+  for (let i = 0; i < text.length; i += splitAt) parts.push(enc.encode(text.slice(i, i + splitAt)));
+  return {
+    ok: true, status: 200,
+    body: { getReader: () => ({ read: async () => (parts.length ? { value: parts.shift(), done: false } : { done: true }) }) },
+  };
+}
+const delta = (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}`;
+
+test('streamChat: passes on each piece, ignores keep-alives, asks for stream', async () => {
+  const bodies = [];
+  global.fetch = async (url, opts) => {
+    bodies.push(JSON.parse(opts.body));
+    return sseResponse([': OPENROUTER PROCESSING', '', delta('Sow '), delta('broad beans'), '', delta(' now.'), 'data: [DONE]']);
+  };
+  const got = [];
+  const out = await streamChat({ provider: 'openrouter', key: 'k', models: ['a'] },
+    { messages: [{ role: 'user', content: 'q' }] }, (t) => got.push(t));
+  assert.deepEqual(got, ['Sow ', 'broad beans', ' now.']);
+  assert.equal(out, 'Sow broad beans now.');
+  assert.equal(bodies[0].stream, true);
+});
+
+test('streamChat: a 429 before any text falls back to the router', async () => {
+  const models = [];
+  global.fetch = async (url, opts) => {
+    const b = JSON.parse(opts.body);
+    models.push(b.model || b.models.join());
+    if (models.length === 1) return { ok: false, status: 429, text: async () => 'busy' };
+    return sseResponse([delta('ok'), 'data: [DONE]']);
+  };
+  const got = [];
+  const out = await streamChat({ provider: 'openrouter', key: 'k', models: ['a'], fallbackModel: 'openrouter/free' },
+    { messages: [{ role: 'user', content: 'q' }] }, (t) => got.push(t));
+  assert.equal(out, 'ok');
+  assert.deepEqual(models, ['a', 'openrouter/free']);
+});
+
+test('streamChat: an error after text has been shown is not retried', async () => {
+  let n = 0;
+  global.fetch = async () => {
+    n++;
+    return sseResponse([delta('Half an'), `data: ${JSON.stringify({ error: { code: 502, message: 'provider died' } })}`]);
+  };
+  const got = [];
+  await assert.rejects(
+    streamChat({ provider: 'openrouter', key: 'k', models: ['a'], fallbackModel: 'openrouter/free' },
+      { messages: [{ role: 'user', content: 'q' }] }, (t) => got.push(t)),
+    (err) => err.status === 502);
+  assert.equal(n, 1);
+  assert.deepEqual(got, ['Half an']);
+});
+
+test('streamChat: a model that never starts is abandoned at timeoutMs', async () => {
+  global.fetch = (url, opts) => new Promise((resolve, reject) => {
+    opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  });
+  await assert.rejects(
+    streamChat({ provider: 'openrouter', key: 'k', models: ['a'], timeoutMs: 50 },
+      { messages: [{ role: 'user', content: 'q' }] }, () => {}),
+    (err) => err.status === 504 && aiErrorReply(err).status === 503);
+});
+
+test('streamChat: cancelling (client went away) is reported as cancelled, not a timeout', async () => {
+  global.fetch = (url, opts) => new Promise((resolve, reject) => {
+    opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  });
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(), 20);
+  await assert.rejects(
+    streamChat({ provider: 'openrouter', key: 'k', models: ['a'], fallbackModel: 'openrouter/free', timeoutMs: 5000 },
+      { messages: [{ role: 'user', content: 'q' }] }, () => {}, ac.signal),
+    (err) => err.cancelled === true);
+});
+
+test('streamChat → Anthropic own key: one whole answer', async () => {
+  stubFetch({ json: { content: [{ type: 'text', text: 'whole answer' }] } });
+  const got = [];
+  const out = await streamChat({ provider: 'anthropic', key: 'ak', model: 'm', byo: true },
+    { messages: [{ role: 'user', content: 'q' }] }, (t) => got.push(t));
+  assert.deepEqual(got, ['whole answer']);
+  assert.equal(out, 'whole answer');
+});

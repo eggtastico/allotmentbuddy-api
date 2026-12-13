@@ -1,0 +1,72 @@
+const { test } = require('node:test');
+const assert = require('node:assert');
+const { buildBriefing, cropsMentioned, monthDay } = require('./assistant-context');
+
+const cat = new Map([
+  ['tomato', { id: 'tomato', name: 'Tomato', sowIndoors: 'Feb-Mar', harvest: 'Jul-Oct', daysToHarvest: 80, spacingCm: 60,
+    frostHardiness: 'tender', companions: [{ id: 'basil', name: 'Basil' }], enemies: [{ id: 'fennel', name: 'Herb Fennel', reason: 'inhibits growth' }],
+    tips: 'Pinch out side shoots.' }],
+  ['broad-bean', { id: 'broad-bean', name: 'Broad Bean', sowOutdoors: 'Oct-Nov, Feb-Apr', harvest: 'Jun-Jul', daysToHarvest: 90, spacingCm: 20, frostHardiness: 'hardy' }],
+  ['garlic', { id: 'garlic', name: 'Garlic', sowOutdoors: 'Oct-Dec', harvest: 'Jun-Jul', spacingCm: 15 }],
+  ['strawberry', { id: 'strawberry', name: 'Strawberry', harvest: 'Jun-Jul' }],
+]);
+
+const now = Date.parse('2026-12-13T10:00:00Z');
+const plot = {
+  name: 'My Allotment',
+  settings: { widthM: 10, heightM: 12 },
+  beds: [{ id: 'b1', name: 'Tomatoes', x: 0, y: 0, widthCells: 4, heightCells: 2 }],
+  plants: [{ id: 'p1', plantId: 'tomato', x: 1, y: 1, quantity: 3, plantedAt: '2026-08-01T00:00:00Z', stage: 'growing' }],
+};
+
+test('the briefing says what is where, what is ready, and the live conditions', () => {
+  const text = buildBriefing({
+    plot,
+    extras: {
+      location: 'Leeds', weather: { temp: 6, condition: 'Drizzle', wind: 12 },
+      forecast: [{ date: '2026-12-14', condition: 'Rain', min: 2, max: 7, precip: 80 }],
+      frost: { last: '04-28', first: '10-30' },
+      tasks: ['Net the brassicas'], alerts: ['Frost tonight: cover tender plants'],
+    },
+    question: 'What should I do this week?',
+  }, cat, now);
+  assert.match(text, /PLOT: "My Allotment", 10m × 12m, 1 beds, 1 plantings/);
+  assert.match(text, /LOCATION: Leeds/);
+  assert.match(text, /WEATHER NOW: 6°C, Drizzle, wind 12 km\/h/);
+  assert.match(text, /2026-12-14 Rain 2–7°C rain 80%/);
+  assert.match(text, /last spring frost about 28 Apr, first autumn frost about 30 Oct/);
+  assert.match(text, /- Tomatoes: Tomato ×3 \(likely ready to harvest, in since 2026-08-01\)/);
+  assert.match(text, /LIKELY READY TO HARVEST: Tomato/);
+  assert.match(text, /THIS WEEK'S JOBS \(from the app\): Net the brassicas/);
+  assert.match(text, /TODAY'S ALERTS: Frost tonight/);
+});
+
+test('crops in the plot are grounded with their reference facts', () => {
+  const text = buildBriefing({ plot, question: '' }, cat, now);
+  assert.match(text, /CROP REFERENCE/);
+  assert.match(text, /- Tomato: sow indoors Feb-Mar; harvest Jul-Oct; ~80 days to harvest; spacing 60cm; tender; grows well with Basil; keep away from Herb Fennel \(inhibits growth\); tip: Pinch out side shoots\./);
+});
+
+test('crops named in the question are grounded too, plurals included, and listed first', () => {
+  const text = buildBriefing({ plot, question: 'Can I still plant garlic and broad beans?' }, cat, now);
+  const ref = text.slice(text.indexOf('CROP REFERENCE'));
+  const order = ['Garlic', 'Broad Bean', 'Tomato'].map((n) => ref.indexOf(`- ${n}:`));
+  assert.ok(order.every((i) => i > 0), 'all three grounded');
+  assert.ok(order[0] < order[2] && order[1] < order[2], 'asked-about crops come before plot crops');
+});
+
+test('cropsMentioned matches whole words and plural forms only', () => {
+  const names = (t) => cropsMentioned(t, cat).map((r) => r.id).sort();
+  assert.deepEqual(names('strawberries and tomatoes'), ['strawberry', 'tomato']);
+  assert.deepEqual(names('Garlic!'), ['garlic']);
+  assert.deepEqual(names('tomatillo'), []);
+  assert.deepEqual(names(''), []);
+});
+
+test('an empty plot and missing extras still give a sensible briefing', () => {
+  const text = buildBriefing({ plot: { name: 'New', settings: {}, beds: [], plants: [] } }, cat, now);
+  assert.match(text, /nothing planted yet/);
+  assert.match(text, /LOCATION: not set/);
+  assert.doesNotMatch(text, /CROP REFERENCE/);
+  assert.equal(monthDay('11-05'), '5 Nov');
+});

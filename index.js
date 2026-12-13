@@ -5,7 +5,8 @@ const { guideKey, createGuideCache, createUserCap } = require('./ai-budget');
 const { catalogue, summarisePlots, fetchPlotsByCode } = require('./connector');
 const { handleMcp } = require('./mcp');
 const { register: registerOauth } = require('./oauth');
-const { readByo, callChat, callVision, sendAiError } = require('./ai-provider');
+const { readByo, callChat, callVision, streamChat, aiErrorReply, sendAiError } = require('./ai-provider');
+const { buildBriefing } = require('./assistant-context');
 
 const app = express();
 app.use(express.json({ limit: '20mb' }));
@@ -165,7 +166,7 @@ app.post('/api/byo-test', requireAuth, async (req, res) => {
 
 // ── Garden AI chat ─────────────────────────────────────────────────────────
 app.post('/api/garden-ai', requireAuth, spendAi, async (req, res) => {
-  const { messages, context } = req.body;
+  const { messages, context, plot, extras, stream } = req.body;
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: 'No messages provided.' });
   }
@@ -179,13 +180,38 @@ app.post('/api/garden-ai', requireAuth, spendAi, async (req, res) => {
     : month < 8 ? 'summer'
     : 'autumn';
 
+  // The app sends its live plot and what only it knows (weather, frost dates,
+  // this week's jobs). That becomes a briefing with reference facts for the
+  // crops involved, so answers are about this plot and use the app's own data.
+  // Older clients send a one-line context string instead.
+  let briefing = null;
+  if (plot && typeof plot === 'object') {
+    try {
+      const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+      briefing = buildBriefing({ plot, extras, question: lastUser?.content }, catalogue(), now);
+    } catch (err) {
+      console.error('[garden-ai] briefing failed:', err.message);
+    }
+  }
+
+  const situation = briefing
+    ? `THE GARDENER'S PLOT, as Allotment Buddy has it right now:
+
+${briefing}
+
+How to use this:
+- Treat the plot, weather, frost dates and jobs above as facts. Refer to their actual beds and crops by name.
+- For sowing and harvest months, spacing, hardiness and companions, the CROP REFERENCE is correct for this app: use it over your general knowledge. If you go beyond it, say the advice is general.
+- If something they ask about isn't in their plot, say so rather than inventing it.`
+    : `Current garden context: ${context || 'No context provided.'}
+Current date: ${now.toLocaleDateString('en-GB')} (${monthName}, ${season})`;
+
   const systemPrompt = `You are Allotment Buddy's AI garden assistant — friendly, knowledgeable, and encouraging. You help UK allotment gardeners plan and maintain their gardens.
 
-Current garden context: ${context || 'No context provided.'}
-Current date: ${now.toLocaleDateString('en-GB')} (${monthName}, ${season})
+${situation}
 
 You are an EXPERT in:
-- UK allotment gardening with knowledge of typical UK frost dates (last frost: late April south, mid-May north; first frost: mid-October north, late November south)
+- UK allotment gardening and typical UK frost dates
 - Companion planting — which plants help or hinder each other
 - Crop rotation — 4-year rotation groups (legumes, brassicas, roots/alliums, solanaceae/cucurbits)
 - Soil health and organic matter
@@ -202,22 +228,55 @@ NUTRIENT & FEEDING ADVICE — always consider:
 
 Guidelines:
 - Give practical, specific advice for UK/temperate climate gardening
-- Mention companion planting benefits and things to avoid
-- Suggest crop rotation when relevant
-- Recommend specific feeds/nutrients when the user has planted specific crops
-- Consider the current month and what should be done NOW
-- Keep responses concise but helpful (2–3 paragraphs max)
+- Consider the current month and the weather — what should be done NOW
+- Keep responses concise but helpful (2–3 paragraphs max); short lists are fine
 - Use emojis sparingly for friendliness
-- If suggesting layouts, describe positions clearly
 - Suggest organic solutions first for pests`;
 
+  let ai;
   try {
-    const ai = resolveAi(req, 'chat');
-    console.log(`[garden-ai] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}, ${messages.length} messages`);
-    // The free models reason before answering, and that counts against the cap:
-    // a two-paragraph reply took ~1,050 tokens in all, so 1000 cut it off.
-    const reply = await callChat(ai, { system: systemPrompt, messages, temperature: 0.7, maxTokens: 4000 })
-      || 'Sorry, I could not generate a response.';
+    ai = resolveAi(req, 'chat');
+  } catch (err) {
+    if (err.status) return sendAiError(res, err);
+    return res.status(500).json({ error: err.message || 'AI request failed.' });
+  }
+  console.log(`[garden-ai] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}, ${messages.length} messages${briefing ? ', plot briefing' : ''}${stream ? ', streamed' : ''}`);
+  // The free models reason before answering, and that counts against the cap:
+  // a two-paragraph reply took ~1,050 tokens in all, so 1000 cut it off.
+  const args = { system: systemPrompt, messages, temperature: 0.7, maxTokens: 4000 };
+
+  if (stream === true) {
+    // NDJSON, one object per line: {"t":"..."} pieces, then {"done":true}, or
+    // {"error":"..."} if it fails. The free models can think for 20s or more
+    // before their first word, so the stream opens at once and an empty {}
+    // goes out every 15s: nginx drops a connection that is quiet for 60s.
+    const cancel = new AbortController();
+    res.on('close', () => { if (!res.writableEnded) cancel.abort(); });
+    res.status(200).set({
+      'Content-Type': 'application/x-ndjson; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no', // nginx: pass each line on as it comes
+    });
+    res.flushHeaders();
+    const line = (o) => res.write(`${JSON.stringify(o)}\n`);
+    const beat = setInterval(() => line({}), 15000);
+    try {
+      const reply = await streamChat(ai, args, (t) => line({ t }), cancel.signal);
+      if (!reply) line({ t: 'Sorry, I could not generate a response.' });
+      res.end(`${JSON.stringify({ done: true })}\n`);
+      console.log(`[garden-ai] ✓ streamed ${reply ? reply.length : 0} chars`);
+    } catch (err) {
+      if (err.cancelled) return console.log('[garden-ai] client went away');
+      console.error('[garden-ai] Error:', err.status || '', err.message || err);
+      res.end(`${JSON.stringify({ error: err.status ? aiErrorReply(err).error : 'AI request failed.' })}\n`);
+    } finally {
+      clearInterval(beat);
+    }
+    return;
+  }
+
+  try {
+    const reply = await callChat(ai, args) || 'Sorry, I could not generate a response.';
     console.log('[garden-ai] ✓ Response generated');
     res.json({ reply });
   } catch (err) {
