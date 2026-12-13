@@ -2,7 +2,8 @@ require('dotenv').config();
 const path = require('node:path');
 const express = require('express');
 const { guideKey, createGuideCache, createUserCap } = require('./ai-budget');
-const { catalogue, summarisePlots } = require('./connector');
+const { catalogue, summarisePlots, fetchPlotsByCode } = require('./connector');
+const { handleMcp } = require('./mcp');
 
 const app = express();
 app.use(express.json({ limit: '20mb' }));
@@ -601,22 +602,8 @@ app.post('/api/lookup-barcode', requireAuth, async (req, res) => {
 
 // ── AI connector: a user's own plot, via their personal connect code ─────────
 // The code is not a Supabase session — it resolves to the owner's plots through
-// the ab_plot_by_connect_token security-definer function, called with the anon
-// key. So this path has its own guard, separate from requireAuth.
-async function fetchPlotsByCode(code) {
-  const r = await fetch(`${SUPABASE_URL}/rest/v1/rpc/ab_plot_by_connect_token`, {
-    method: 'POST',
-    headers: {
-      apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-      'content-type': 'application/json',
-    },
-    body: JSON.stringify({ p_token: code }),
-  });
-  if (!r.ok) throw new Error(`rpc ${r.status}`);
-  return r.json(); // { plots: [...] } for a valid code, or null for an unknown one
-}
-
+// the ab_plot_by_connect_token security-definer function (see connector.js,
+// fetchPlotsByCode). So this path has its own guard, separate from requireAuth.
 async function requireConnectCode(req, res, next) {
   const auth = req.headers.authorization || '';
   const code = (auth.startsWith('Bearer ') ? auth.slice(7) : (req.query.code || '')).trim();
@@ -649,6 +636,12 @@ app.get('/api/connector/plot', requireConnectCode, (req, res) => {
     ...summarisePlots(req.plots, catalogue()),
   });
 });
+
+// ── MCP connector (Claude & other MCP clients) ───────────────────────────────
+// One Streamable-HTTP endpoint; the connect code rides in the URL path. Public
+// tools work without one, my_plot needs it. Served under nginx /allotment-mcp/.
+app.all('/allotment-mcp/:code', handleMcp);
+app.all('/allotment-mcp', handleMcp);
 
 // ── Error handling ────────────────────────────────────────────────────────
 process.on('unhandledRejection', (reason, promise) => {

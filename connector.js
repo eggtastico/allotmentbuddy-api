@@ -110,4 +110,58 @@ function summarisePlots(plots, cat, now = Date.now()) {
   return { plots: out, readyToHarvest: [...ready] };
 }
 
-module.exports = { catalogue, bedOfPlant, bedLabel, cropStatus, summarisePlots, CATALOGUE_PATH };
+// ── Shared data access (used by the REST endpoints and the MCP connector) ─────
+
+/** Resolve a connect code to its owner's plots via the security-definer RPC. */
+async function fetchPlotsByCode(code) {
+  const url = process.env.SUPABASE_URL;
+  const key = process.env.SUPABASE_ANON_KEY;
+  const r = await fetch(`${url}/rest/v1/rpc/ab_plot_by_connect_token`, {
+    method: 'POST',
+    headers: { apikey: key, Authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ p_token: code }),
+  });
+  if (!r.ok) throw new Error(`rpc ${r.status}`);
+  return r.json(); // { plots: [...] } for a valid code, or null for an unknown one
+}
+
+const compact = (p) => ({
+  id: p.id, name: p.name, category: p.category,
+  ...(p.sowOutdoors || p.sowIndoors ? { sow: p.sowOutdoors || p.sowIndoors } : {}),
+  ...(p.harvest ? { harvest: p.harvest } : {}),
+  ...(p.daysToHarvest ? { daysToHarvest: p.daysToHarvest } : {}),
+  ...(p.spacingCm ? { spacingCm: p.spacingCm } : {}),
+});
+
+/** Crops whose name or id contains the query (case-insensitive). */
+function searchCrops(query, limit = 12) {
+  const q = String(query || '').trim().toLowerCase();
+  if (!q) return [];
+  const out = [];
+  for (const p of catalogue().values()) {
+    if (p.name.toLowerCase().includes(q) || p.id.includes(q)) out.push(compact(p));
+    if (out.length >= limit) break;
+  }
+  return out;
+}
+
+/** One crop's full record, by id (exact) or name (case-insensitive). */
+function getCrop(crop) {
+  const cat = catalogue();
+  const key = String(crop || '').trim().toLowerCase();
+  if (cat.has(key)) return cat.get(key);
+  for (const p of cat.values()) if (p.name.toLowerCase() === key) return p;
+  return null;
+}
+
+/** A crop's companions and enemies (with reasons), or null if unknown. */
+function companionsFor(crop) {
+  const p = getCrop(crop);
+  if (!p) return null;
+  return { crop: p.name, companions: p.companions || [], enemies: p.enemies || [] };
+}
+
+module.exports = {
+  catalogue, bedOfPlant, bedLabel, cropStatus, summarisePlots, CATALOGUE_PATH,
+  fetchPlotsByCode, searchCrops, getCrop, companionsFor,
+};
