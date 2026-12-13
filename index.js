@@ -4,9 +4,12 @@ const express = require('express');
 const { guideKey, createGuideCache, createUserCap } = require('./ai-budget');
 const { catalogue, summarisePlots, fetchPlotsByCode } = require('./connector');
 const { handleMcp } = require('./mcp');
+const { register: registerOauth } = require('./oauth');
 
 const app = express();
 app.use(express.json({ limit: '20mb' }));
+// OAuth token/authorize endpoints POST application/x-www-form-urlencoded.
+app.use(express.urlencoded({ extended: true }));
 
 // Enable CORS for all origins
 app.use((req, res, next) => {
@@ -642,6 +645,10 @@ app.get('/api/connector/plot', requireConnectCode, (req, res) => {
 // tools work without one, my_plot needs it. Served under nginx /allotment-mcp/.
 app.all('/allotment-mcp/:code', handleMcp);
 app.all('/allotment-mcp', handleMcp);
+
+// OAuth 2.1 (+ PKCE) so Claude's connector UI can sign a user in with their
+// connect code. Discovery (.well-known), dynamic registration, authorize, token.
+registerOauth(app);
 
 // ── Error handling ────────────────────────────────────────────────────────
 process.on('unhandledRejection', (reason, promise) => {

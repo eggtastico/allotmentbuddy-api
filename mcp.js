@@ -1,9 +1,16 @@
 // A minimal Model Context Protocol server over Streamable HTTP, so Claude (and
 // any MCP client) can connect to Allotment Buddy. Hand-rolled JSON-RPC rather
-// than the SDK, to stay in this CommonJS app. One endpoint, /allotment-mcp/:code,
-// where the connect code lives in the URL path (the secret, revocable in the app).
-// Public tools work with or without a code; my_plot needs one.
+// than the SDK, to stay in this CommonJS app.
+//
+// A client proves who it is in one of two ways, both resolving to the same
+// connect code (the secret, revocable in the app):
+//   • the code in the URL path — /allotment-mcp/:code (simple clients, ChatGPT);
+//   • an OAuth 2.1 bearer token — Authorization: Bearer <code> (Claude's UI).
+// With no credential at all we answer 401 + WWW-Authenticate pointing at the
+// protected-resource metadata, which is what kicks off Claude's OAuth flow.
+// Public tools work once connected; my_plot needs the code.
 const { summarisePlots, fetchPlotsByCode, searchCrops, getCrop, companionsFor, catalogue } = require('./connector');
+const { PRM_PATH, ORIGIN } = require('./oauth');
 
 const DEFAULT_PROTOCOL = '2025-06-18';
 const SERVER_INFO = { name: 'allotment-buddy', version: '1.0.0', title: 'Allotment Buddy' };
@@ -89,9 +96,20 @@ async function handleMessage(msg, code) {
   }
 }
 
-/** Express handler for POST/GET /allotment-mcp/:code. */
+const challenge = (res) =>
+  res.set('WWW-Authenticate', `Bearer resource_metadata="${ORIGIN}${PRM_PATH}/allotment-mcp"`);
+
+/** Express handler for POST/GET /allotment-mcp[/:code]. */
 async function handleMcp(req, res) {
-  const code = (req.params && req.params.code) ? String(req.params.code).trim() : '';
+  const pathCode = (req.params && req.params.code) ? String(req.params.code).trim() : '';
+  const authz = req.headers.authorization || '';
+  const bearer = authz.startsWith('Bearer ') ? authz.slice(7).trim() : '';
+  const code = pathCode || bearer;
+  // No credential at all → 401 with the OAuth pointer, so Claude starts its flow.
+  if (!code) {
+    challenge(res);
+    return res.status(401).json(rpcError((req.body && req.body.id) ?? null, -32001, 'Authentication required. Connect with your Allotment Buddy code.'));
+  }
   if (req.method === 'GET') {
     // No server-initiated stream; tell clients to use POST.
     return res.status(405).set('Allow', 'POST').json(rpcError(null, -32000, 'Use POST for MCP messages.'));
