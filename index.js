@@ -83,6 +83,28 @@ function aiUnavailable(res, upstreamStatus) {
   return res.status(502).json({ error: 'The AI service is unavailable right now. Try again later.' });
 }
 
+// Accept a data URL (data:<mediaType>;base64,<data>) or bare base64 — the
+// Allotment Buddy client strips the prefix and sends bare base64. Bare base64
+// carries no type, so read it off the file signature. Returns { base64Data,
+// mediaType } or { error } with the message to send back at 400.
+function decodeInlineImage(imageBase64) {
+  if (!imageBase64) return { error: 'No image provided.' };
+  const match = imageBase64.match(/^data:([^;]+);base64,(.+)$/);
+  const base64Data = match ? match[2] : imageBase64;
+  if (!/^[A-Za-z0-9+/]+=*$/.test(base64Data)) {
+    return { error: 'Invalid image format. Expected base64 image data.' };
+  }
+  const sniffed =
+    base64Data.startsWith('/9j/') ? 'image/jpeg'
+    : base64Data.startsWith('iVBOR') ? 'image/png'
+    : base64Data.startsWith('R0lGOD') ? 'image/gif'
+    : base64Data.startsWith('UklGR') ? 'image/webp'
+    : null;
+  const allowed = ['image/jpeg', 'image/png', 'image/gif', 'image/webp'];
+  const mediaType = allowed.includes(match?.[1]) ? match[1] : sniffed || 'image/jpeg';
+  return { base64Data, mediaType };
+}
+
 // ── AI budget ───────────────────────────────────────────────────────────────
 // The free tier allows 50 free-model requests a day across every user and feature (see
 // ai-budget.js): grow guides are cached, and each user is capped so no one uses the lot.
@@ -461,6 +483,74 @@ Return only valid JSON, no markdown, no explanation.`;
   } catch (err) {
     console.error('[scan-seed-pack] Error:', err.message || err);
     res.status(500).json({ error: err.message || 'Scan failed.' });
+  }
+});
+
+// ── Pest / disease photo identifier ─────────────────────────────────────────
+app.post('/api/identify-pest', requireAuth, spendAi, async (req, res) => {
+  const img = decodeInlineImage(req.body.imageBase64);
+  if (img.error) return res.status(400).json({ error: img.error });
+  const { base64Data, mediaType } = img;
+
+  try {
+    console.log('[identify-pest] Processing image with OpenRouter...');
+
+    const prompt = `You are a UK allotment and kitchen-garden expert looking at a close-up photo of a plant that may have a problem. Identify the single most likely cause of what you can see — a pest, a disease, or a nutrient/environmental disorder. Return ONLY a JSON object with these fields (omit any you genuinely cannot judge):
+{
+  "name": "string — the common name, e.g. Tomato blight, Cabbage white caterpillars, Powdery mildew",
+  "category": "pest" | "disease" | "disorder" | "unknown",
+  "confidence": "high" | "medium" | "low",
+  "affected": "string — the plant and/or part affected, if you can tell",
+  "severity": "low" | "medium" | "high",
+  "symptoms": "string — the visible signs that point to this, one or two sentences",
+  "treatment": "string — what to do now, organic and cultural controls first; no pesticide brand names",
+  "prevention": "string — how to avoid it next season, one or two sentences"
+}
+If the photo is too unclear or shows a healthy plant, set "category" to "unknown", "name" to "Unknown", and use "symptoms" to say what a clearer photo would need to show. This is general guidance, not a lab diagnosis. Return only valid JSON, no markdown, no explanation.`;
+
+    const openrouterRes = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
+      },
+      body: JSON.stringify({
+        models: OPENROUTER_VISION_MODELS,
+        messages: [
+          {
+            role: 'user',
+            content: [
+              { type: 'text', text: prompt },
+              { type: 'image_url', image_url: { url: `data:${mediaType};base64,${base64Data}` } },
+            ],
+          },
+        ],
+        // Match scan-seed-pack: the free vision models reason before answering
+        // and a tight cap leaves no room for the JSON.
+        max_tokens: 4000,
+      }),
+    });
+
+    if (!openrouterRes.ok) {
+      const err = await openrouterRes.text();
+      console.error('[identify-pest] OpenRouter error:', err);
+      return aiUnavailable(res, openrouterRes.status);
+    }
+
+    const data = await openrouterRes.json();
+    const text = data.choices?.[0]?.message?.content?.trim() || '{}';
+    let diagnosis = {};
+    try {
+      const jsonMatch = text.match(/\{[\s\S]*\}/);
+      diagnosis = jsonMatch ? JSON.parse(jsonMatch[0]) : { name: 'Unknown', category: 'unknown' };
+    } catch {
+      diagnosis = { name: 'Unknown', category: 'unknown' };
+    }
+    console.log('[identify-pest] ✓ Identified:', diagnosis.name || 'Unknown');
+    res.json({ diagnosis });
+  } catch (err) {
+    console.error('[identify-pest] Error:', err.message || err);
+    res.status(500).json({ error: err.message || 'Identification failed.' });
   }
 });
 
