@@ -56,6 +56,16 @@ function referenceLine(rec) {
   if (rec.frostHardiness) parts.push(rec.frostHardiness);
   if (rec.sunPreference) parts.push(`sun: ${rec.sunPreference}`);
   if (rec.rotationGroupLabel) parts.push(`rotation: ${rec.rotationGroupLabel}`);
+  const gf = rec.growingFacts;
+  if (gf) {
+    if (gf.sowDepthCm != null) parts.push(`sow ${gf.sowDepthCm === 0 ? 'at surface' : `${gf.sowDepthCm}cm deep`}`);
+    if (gf.rowSpacingCm != null) parts.push(`rows ${gf.rowSpacingCm}cm apart`);
+    if (gf.soilPh) parts.push(`pH ${gf.soilPh}`);
+    if (gf.storage) parts.push(`store: ${clip(gf.storage, 120)}`);
+  }
+  if (Array.isArray(rec.commonProblems) && rec.commonProblems.length) {
+    parts.push(`watch for ${rec.commonProblems.slice(0, 4).map((x) => x.name).join(', ')}`);
+  }
   const good = list(rec.companions, 6).map((c) => c.name);
   if (good.length) parts.push(`grows well with ${good.join(', ')}`);
   const bad = list(rec.enemies, 4).map((e) => (e.reason ? `${e.name} (${clip(e.reason, 70)})` : e.name));
@@ -125,6 +135,21 @@ function buildBriefing({ plot, extras = {}, question = '' }, cat, now = Date.now
     lines.push('');
     lines.push('CROP REFERENCE (Allotment Buddy\'s own data — treat as correct):');
     for (const rec of ref) lines.push(referenceLine(rec));
+  }
+
+  // Deduped problems across the crops above, with Allotment Buddy's organic-first
+  // fixes — so the assistant checks these before improvising a remedy.
+  const seen = new Set();
+  const probs = [];
+  for (const rec of ref) {
+    for (const pr of Array.isArray(rec.commonProblems) ? rec.commonProblems : []) {
+      if (pr && pr.name && !seen.has(pr.name) && probs.length < 12) { seen.add(pr.name); probs.push(pr); }
+    }
+  }
+  if (probs.length) {
+    lines.push('');
+    lines.push('COMMON PROBLEMS TO WATCH (Allotment Buddy\'s organic-first fixes; check these first):');
+    for (const pr of probs) lines.push(`- ${pr.name}${pr.category ? ` (${pr.category})` : ''}: ${clip(pr.fix || '', 140)}`);
   }
   return lines.join('\n');
 }

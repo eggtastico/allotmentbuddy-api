@@ -5,7 +5,12 @@ const { buildBriefing, cropsMentioned, monthDay } = require('./assistant-context
 const cat = new Map([
   ['tomato', { id: 'tomato', name: 'Tomato', sowIndoors: 'Feb-Mar', harvest: 'Jul-Oct', daysToHarvest: 80, spacingCm: 60,
     frostHardiness: 'tender', companions: [{ id: 'basil', name: 'Basil' }], enemies: [{ id: 'fennel', name: 'Herb Fennel', reason: 'inhibits growth' }],
-    tips: 'Pinch out side shoots.' }],
+    tips: 'Pinch out side shoots.',
+    growingFacts: { sowDepthCm: 1, depthNote: 'sow indoors', rowSpacingCm: 60, soilPh: '5.5–7.0', storage: 'Eat fresh or bottle; freezes as sauce.' },
+    commonProblems: [
+      { name: 'Potato & tomato blight', category: 'disease', symptom: 'Brown patches spread fast.', fix: 'Pull up and bin affected plants.' },
+      { name: 'Blossom end rot', category: 'disorder', symptom: 'Sunken patch at the fruit base.', fix: 'Water steadily; remove affected fruit.' },
+    ] }],
   ['broad-bean', { id: 'broad-bean', name: 'Broad Bean', sowOutdoors: 'Oct-Nov, Feb-Apr', harvest: 'Jun-Jul', daysToHarvest: 90, spacingCm: 20, frostHardiness: 'hardy' }],
   ['garlic', { id: 'garlic', name: 'Garlic', sowOutdoors: 'Oct-Dec', harvest: 'Jun-Jul', spacingCm: 15 }],
   ['strawberry', { id: 'strawberry', name: 'Strawberry', harvest: 'Jun-Jul' }],
@@ -44,7 +49,7 @@ test('the briefing says what is where, what is ready, and the live conditions', 
 test('crops in the plot are grounded with their reference facts', () => {
   const text = buildBriefing({ plot, question: '' }, cat, now);
   assert.match(text, /CROP REFERENCE/);
-  assert.match(text, /- Tomato: sow indoors Feb-Mar; harvest Jul-Oct; ~80 days to harvest; spacing 60cm; tender; grows well with Basil; keep away from Herb Fennel \(inhibits growth\); tip: Pinch out side shoots\./);
+  assert.match(text, /- Tomato: sow indoors Feb-Mar; harvest Jul-Oct; ~80 days to harvest; spacing 60cm; tender; sow 1cm deep; rows 60cm apart; pH 5\.5–7\.0; store: Eat fresh or bottle; freezes as sauce\.; watch for Potato & tomato blight, Blossom end rot; grows well with Basil; keep away from Herb Fennel \(inhibits growth\); tip: Pinch out side shoots\./);
 });
 
 test('crops named in the question are grounded too, plurals included, and listed first', () => {
@@ -80,4 +85,22 @@ test("the month-by-month guide is included when the app sends it", () => {
   assert.match(text, /THIS MONTH ON THE PLOT — December/);
   assert.match(text, /Winter brassicas at their peak\./);
   assert.match(text, /Typical jobs this month: Pull leeks and roots; Prune apple and pear trees/);
+});
+
+test('crop reference carries growing facts and a watch-for list', () => {
+  const text = buildBriefing({ plot, question: '' }, cat, now);
+  assert.match(text, /sow 1cm deep; rows 60cm apart; pH 5\.5–7\.0; store: Eat fresh/);
+  assert.match(text, /watch for Potato & tomato blight, Blossom end rot/);
+});
+
+test('a deduped problems-to-watch block gives the organic-first fixes', () => {
+  const text = buildBriefing({ plot, question: '' }, cat, now);
+  assert.match(text, /COMMON PROBLEMS TO WATCH \(Allotment Buddy's organic-first fixes; check these first\):/);
+  assert.match(text, /- Potato & tomato blight \(disease\): Pull up and bin affected plants\./);
+  assert.match(text, /- Blossom end rot \(disorder\): Water steadily; remove affected fruit\./);
+});
+
+test('no problems block when crops carry none', () => {
+  const text = buildBriefing({ plot: { name: 'P', settings: {}, beds: [], plants: [{ id: 'x', plantId: 'strawberry' }] }, question: '' }, cat, now);
+  assert.doesNotMatch(text, /COMMON PROBLEMS TO WATCH/);
 });
