@@ -166,7 +166,7 @@ app.post('/api/byo-test', requireAuth, async (req, res) => {
 
 // ── Garden AI chat ─────────────────────────────────────────────────────────
 app.post('/api/garden-ai', requireAuth, spendAi, async (req, res) => {
-  const { messages, context, plot, extras, stream } = req.body;
+  const { messages, context, plot, extras, stream, intent } = req.body;
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: 'No messages provided.' });
   }
@@ -231,7 +231,13 @@ Guidelines:
 - Consider the current month and the weather — what should be done NOW
 - Keep responses concise but helpful (2–3 paragraphs max); short lists are fine
 - Use emojis sparingly for friendliness
-- Suggest organic solutions first for pests`;
+- Suggest organic solutions first for pests
+- Write things to do as a list, one job per item, starting with the job in bold (e.g. "- **Earth up the potatoes** – they're showing green"), so the gardener can add each one to their tasks${intent === 'week' ? `
+
+THE GARDENER TAPPED "PLAN MY WEEK". Reply with:
+- One opening line on what the week's weather means for the plot (name the days).
+- Then a numbered list of 4–8 jobs for the next 7 days, most important first. Each item: the job in bold, which bed or crop, and the best day given the forecast. Draw on their beds, the app's jobs and alerts, this month's guide, their seed packets (anything to sow now) and their logged problems.
+- Nothing else: no preamble, no sign-off.` : ''}`;
 
   let ai;
   try {
