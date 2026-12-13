@@ -5,6 +5,7 @@ const { guideKey, createGuideCache, createUserCap } = require('./ai-budget');
 const { catalogue, summarisePlots, fetchPlotsByCode } = require('./connector');
 const { handleMcp } = require('./mcp');
 const { register: registerOauth } = require('./oauth');
+const { readByo, callChat, callVision, sendAiError } = require('./ai-provider');
 
 const app = express();
 app.use(express.json({ limit: '20mb' }));
@@ -15,7 +16,7 @@ app.use(express.urlencoded({ extended: true }));
 app.use((req, res, next) => {
   res.header('Access-Control-Allow-Origin', '*');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
-  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.header('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-AI-Provider, X-AI-Key, X-AI-Model');
   if (req.method === 'OPTIONS') {
     return res.sendStatus(200);
   }
@@ -44,6 +45,18 @@ console.log(`✓ Using OpenRouter with vision models: ${OPENROUTER_VISION_MODELS
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_ANON_KEY = process.env.SUPABASE_ANON_KEY;
+
+// Which AI to use for a request: the user's own key (if they sent one) or the
+// shared free pool. `kind` picks the right default model list for OpenRouter.
+function resolveAi(req, kind) {
+  const byo = readByo(req);
+  const models = kind === 'vision' ? OPENROUTER_VISION_MODELS : OPENROUTER_CHAT_MODELS;
+  if (byo.byo) {
+    // Their key. For OpenRouter with no model override, fall back to the free list.
+    return { byo: true, provider: byo.provider, key: byo.key, model: byo.model, models: byo.provider === 'openrouter' ? models : undefined };
+  }
+  return { byo: false, provider: 'openrouter', key: OPENROUTER_API_KEY, models };
+}
 
 // ── Health check ──────────────────────────────────────────────────────────
 app.get('/health', (req, res) => {
@@ -78,16 +91,6 @@ async function requireAuth(req, res, next) {
   }
 }
 
-// ── Upstream failure ───────────────────────────────────────────────────────
-// OpenRouter answers 429 when every listed free model is rate-limited, or the
-// key has used up its daily free-model allowance. Say that, not "check the key".
-function aiUnavailable(res, upstreamStatus) {
-  if (upstreamStatus === 429) {
-    return res.status(429).json({ error: 'The free AI models are busy or today’s limit has been reached. Try again later.' });
-  }
-  return res.status(502).json({ error: 'The AI service is unavailable right now. Try again later.' });
-}
-
 // Accept a data URL (data:<mediaType>;base64,<data>) or bare base64 — the
 // Allotment Buddy client strips the prefix and sends bare base64. Bare base64
 // carries no type, so read it off the file signature. Returns { base64Data,
@@ -117,6 +120,8 @@ const guideCache = createGuideCache(path.join(__dirname, 'data', 'grow-guides.js
 const userCap = createUserCap(Number(process.env.AI_DAILY_PER_USER) || 20);
 
 function spendAi(req, res, next) {
+  // A user on their own key doesn't draw from our shared free allowance.
+  if (readByo(req).byo) return next();
   if (userCap.take(req.user.id)) return next();
   console.warn(`[ai-budget] ${req.user.id} reached ${userCap.limit} requests today`);
   res.status(429).json({ error: `You’ve used today’s ${userCap.limit} AI requests. They reset at midnight UTC.` });
@@ -137,6 +142,22 @@ app.get('/api/ai-quota', requireAuth, async (req, res) => {
     shared: keyStatus.value, // { used, limit, remaining } across everyone, or null if unknown
     you: { used: userCap.used(req.user.id), limit: userCap.limit },
   });
+});
+
+// ── Bring-your-own-AI key test ───────────────────────────────────────────────
+// A quick, cheap round-trip so the setup screen can tell the user their key and
+// model work, before they rely on them. Only runs on a user-supplied key.
+app.post('/api/byo-test', requireAuth, async (req, res) => {
+  const ai = resolveAi(req, 'chat');
+  if (!ai.byo) return res.status(400).json({ error: 'No API key provided.' });
+  try {
+    const reply = await callChat(ai, { messages: [{ role: 'user', content: 'Reply with just the word: OK' }], maxTokens: 16 });
+    res.json({ ok: true, provider: ai.provider, sample: String(reply || '').trim().slice(0, 40) });
+  } catch (err) {
+    console.error('[byo-test]', err.status || '', err.message || err);
+    if (err.status) return sendAiError(res, err);
+    res.status(502).json({ error: 'Could not reach the AI provider. Check your connection and try again.' });
+  }
 });
 
 // ── Garden AI chat ─────────────────────────────────────────────────────────
@@ -188,46 +209,17 @@ Guidelines:
 - Suggest organic solutions first for pests`;
 
   try {
-    console.log('[garden-ai] Processing request with OpenRouter...');
-
-    // Build conversation with system prompt
-    const conversationMessages = [
-      {
-        role: 'system',
-        content: systemPrompt,
-      },
-      ...messages,
-    ];
-
-    console.log('[garden-ai] Calling OpenRouter with', messages.length, 'messages');
-    const openrouterRes = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-      },
-      body: JSON.stringify({
-        models: OPENROUTER_CHAT_MODELS,
-        messages: conversationMessages,
-        temperature: 0.7,
-        // The free models reason before answering, and that counts against the
-        // cap: a two-paragraph reply took ~1,050 tokens in all, so 1000 cut it off.
-        max_tokens: 4000,
-      }),
-    });
-
-    if (!openrouterRes.ok) {
-      const error = await openrouterRes.text();
-      console.error('[garden-ai] OpenRouter error:', error);
-      return aiUnavailable(res, openrouterRes.status);
-    }
-
-    const data = await openrouterRes.json();
-    const reply = data.choices?.[0]?.message?.content || 'Sorry, I could not generate a response.';
+    const ai = resolveAi(req, 'chat');
+    console.log(`[garden-ai] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}, ${messages.length} messages`);
+    // The free models reason before answering, and that counts against the cap:
+    // a two-paragraph reply took ~1,050 tokens in all, so 1000 cut it off.
+    const reply = await callChat(ai, { system: systemPrompt, messages, temperature: 0.7, maxTokens: 4000 })
+      || 'Sorry, I could not generate a response.';
     console.log('[garden-ai] ✓ Response generated');
     res.json({ reply });
   } catch (err) {
-    console.error('[garden-ai] Error:', err.message || err);
+    console.error('[garden-ai] Error:', err.status || '', err.message || err);
+    if (err.status) return sendAiError(res, err);
     res.status(500).json({ error: err.message || 'AI request failed.' });
   }
 });
@@ -236,9 +228,12 @@ Guidelines:
 app.post('/api/grow-guide', requireAuth, (req, res, next) => {
   const { plants } = req.body;
   if (!plants) return res.status(400).json({ error: 'No plants provided.' });
-  // The same plants get the same guide: answer from the cache without spending a request.
-  const cached = guideCache.get(guideKey(plants));
-  if (cached) return res.json({ reply: cached, cached: true });
+  // The same plants get the same guide: answer from the cache without spending a
+  // request. A user on their own key skips the shared cache and always runs fresh.
+  if (!readByo(req).byo) {
+    const cached = guideCache.get(guideKey(plants));
+    if (cached) return res.json({ reply: cached, cached: true });
+  }
   next();
 }, spendAi, async (req, res) => {
   const { plants } = req.body;
@@ -260,36 +255,20 @@ Then provide an **Overall Plan**:
 Keep it practical, specific to UK climate, and encouraging. Use markdown formatting with headers and bullet points. Use emojis sparingly.`;
 
   try {
-    console.log('[grow-guide] Processing request with OpenRouter...');
-    const openrouterRes = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-      },
-      body: JSON.stringify({
-        models: OPENROUTER_CHAT_MODELS,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: `I want to grow these plants on my UK allotment:\n\n${plants}\n\nPlease create a comprehensive growing guide with timings, companions, and layout suggestions.` },
-        ],
-      }),
+    const ai = resolveAi(req, 'chat');
+    console.log(`[grow-guide] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}`);
+    const content = await callChat(ai, {
+      system: systemPrompt,
+      messages: [{ role: 'user', content: `I want to grow these plants on my UK allotment:\n\n${plants}\n\nPlease create a comprehensive growing guide with timings, companions, and layout suggestions.` }],
     });
-
-    if (!openrouterRes.ok) {
-      const error = await openrouterRes.text();
-      console.error('[grow-guide] OpenRouter error:', error);
-      return aiUnavailable(res, openrouterRes.status);
-    }
-
-    const data = await openrouterRes.json();
-    const content = data.choices?.[0]?.message?.content;
     const reply = content || 'Sorry, I could not generate a guide.';
-    if (content) guideCache.set(guideKey(plants), content);
+    // Only the shared pool populates the shared cache; a user's own output stays theirs.
+    if (content && !ai.byo) guideCache.set(guideKey(plants), content);
     console.log('[grow-guide] ✓ Response generated');
     res.json({ reply });
   } catch (err) {
-    console.error('[grow-guide] Error:', err.message || err);
+    console.error('[grow-guide] Error:', err.status || '', err.message || err);
+    if (err.status) return sendAiError(res, err);
     res.status(500).json({ error: err.message || 'AI request failed.' });
   }
 });
@@ -355,30 +334,9 @@ ${plantsText}
 Analyze this data and provide watering recommendations for EACH plant listed above.`;
 
   try {
-    console.log('[watering-guide] Processing request with OpenRouter...');
-    const openrouterRes = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-      },
-      body: JSON.stringify({
-        models: OPENROUTER_CHAT_MODELS,
-        messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
-        ],
-      }),
-    });
-
-    if (!openrouterRes.ok) {
-      const error = await openrouterRes.text();
-      console.error('[watering-guide] OpenRouter error:', error);
-      return aiUnavailable(res, openrouterRes.status);
-    }
-
-    const data = await openrouterRes.json();
-    const content = data.choices?.[0]?.message?.content || '{}';
+    const ai = resolveAi(req, 'chat');
+    console.log(`[watering-guide] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}`);
+    const content = await callChat(ai, { system: systemPrompt, messages: [{ role: 'user', content: userPrompt }] }) || '{}';
 
     // Models often wrap the JSON in a ```json fence or a line of preamble.
     let parsed;
@@ -392,7 +350,8 @@ Analyze this data and provide watering recommendations for EACH plant listed abo
     console.log('[watering-guide] ✓ Response generated');
     res.json(parsed);
   } catch (err) {
-    console.error('[watering-guide] Error:', err.message || err);
+    console.error('[watering-guide] Error:', err.status || '', err.message || err);
+    if (err.status) return sendAiError(res, err);
     res.status(500).json({ error: err.message || 'AI request failed.' });
   }
 });
@@ -421,8 +380,6 @@ app.post('/api/scan-seed-pack', requireAuth, spendAi, async (req, res) => {
   const mediaType = allowed.includes(match?.[1]) ? match[1] : sniffed || 'image/jpeg';
 
   try {
-    console.log('[scan-seed-pack] Processing image with OpenRouter...');
-
     const prompt = `You are analyzing a seed packet image. Extract all growing information visible and return ONLY a JSON object with these fields (omit any you cannot find):
 {
   "plant_name": "string — common name",
@@ -439,43 +396,11 @@ app.post('/api/scan-seed-pack', requireAuth, spendAi, async (req, res) => {
 }
 Return only valid JSON, no markdown, no explanation.`;
 
-    const openrouterRes = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-      },
-      body: JSON.stringify({
-        models: OPENROUTER_VISION_MODELS,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              {
-                type: 'text',
-                text: prompt,
-              },
-              {
-                type: 'image_url',
-                image_url: { url: `data:${mediaType};base64,${base64Data}` },
-              },
-            ],
-          },
-        ],
-        // The free vision models reason before answering; at 500 they spent
-        // the whole budget thinking and returned no JSON at all.
-        max_tokens: 4000,
-      }),
-    });
-
-    if (!openrouterRes.ok) {
-      const err = await openrouterRes.text();
-      console.error('[scan-seed-pack] OpenRouter error:', err);
-      return aiUnavailable(res, openrouterRes.status);
-    }
-
-    const data = await openrouterRes.json();
-    const text = data.choices?.[0]?.message?.content?.trim() || '{}';
+    const ai = resolveAi(req, 'vision');
+    console.log(`[scan-seed-pack] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}`);
+    // The free vision models reason before answering; at 500 they spent the
+    // whole budget thinking and returned no JSON at all.
+    const text = (await callVision(ai, { prompt, image: { mediaType, base64Data }, maxTokens: 4000 })).trim() || '{}';
     let extracted = {};
     try {
       const jsonMatch = text.match(/\{[\s\S]*\}/);
@@ -486,7 +411,8 @@ Return only valid JSON, no markdown, no explanation.`;
     console.log('[scan-seed-pack] ✓ Successfully extracted seed info:', extracted.plant_name || 'Unknown plant');
     res.json({ extracted });
   } catch (err) {
-    console.error('[scan-seed-pack] Error:', err.message || err);
+    console.error('[scan-seed-pack] Error:', err.status || '', err.message || err);
+    if (err.status) return sendAiError(res, err);
     res.status(500).json({ error: err.message || 'Scan failed.' });
   }
 });
@@ -498,8 +424,6 @@ app.post('/api/identify-pest', requireAuth, spendAi, async (req, res) => {
   const { base64Data, mediaType } = img;
 
   try {
-    console.log('[identify-pest] Processing image with OpenRouter...');
-
     const prompt = `You are a UK allotment and kitchen-garden expert looking at a close-up photo of a plant that may have a problem. Identify the single most likely cause of what you can see — a pest, a disease, or a nutrient/environmental disorder. Return ONLY a JSON object with these fields (omit any you genuinely cannot judge):
 {
   "name": "string — the common name, e.g. Tomato blight, Cabbage white caterpillars, Powdery mildew",
@@ -513,37 +437,11 @@ app.post('/api/identify-pest', requireAuth, spendAi, async (req, res) => {
 }
 If the photo is too unclear or shows a healthy plant, set "category" to "unknown", "name" to "Unknown", and use "symptoms" to say what a clearer photo would need to show. This is general guidance, not a lab diagnosis. Return only valid JSON, no markdown, no explanation.`;
 
-    const openrouterRes = await fetch(`${OPENROUTER_BASE_URL}/chat/completions`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'Authorization': `Bearer ${OPENROUTER_API_KEY}`,
-      },
-      body: JSON.stringify({
-        models: OPENROUTER_VISION_MODELS,
-        messages: [
-          {
-            role: 'user',
-            content: [
-              { type: 'text', text: prompt },
-              { type: 'image_url', image_url: { url: `data:${mediaType};base64,${base64Data}` } },
-            ],
-          },
-        ],
-        // Match scan-seed-pack: the free vision models reason before answering
-        // and a tight cap leaves no room for the JSON.
-        max_tokens: 4000,
-      }),
-    });
-
-    if (!openrouterRes.ok) {
-      const err = await openrouterRes.text();
-      console.error('[identify-pest] OpenRouter error:', err);
-      return aiUnavailable(res, openrouterRes.status);
-    }
-
-    const data = await openrouterRes.json();
-    const text = data.choices?.[0]?.message?.content?.trim() || '{}';
+    const ai = resolveAi(req, 'vision');
+    console.log(`[identify-pest] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}`);
+    // Match scan-seed-pack: the free vision models reason before answering and
+    // a tight cap leaves no room for the JSON.
+    const text = (await callVision(ai, { prompt, image: { mediaType, base64Data }, maxTokens: 4000 })).trim() || '{}';
     let diagnosis = {};
     try {
       const jsonMatch = text.match(/\{[\s\S]*\}/);
@@ -554,7 +452,8 @@ If the photo is too unclear or shows a healthy plant, set "category" to "unknown
     console.log('[identify-pest] ✓ Identified:', diagnosis.name || 'Unknown');
     res.json({ diagnosis });
   } catch (err) {
-    console.error('[identify-pest] Error:', err.message || err);
+    console.error('[identify-pest] Error:', err.status || '', err.message || err);
+    if (err.status) return sendAiError(res, err);
     res.status(500).json({ error: err.message || 'Identification failed.' });
   }
 });
