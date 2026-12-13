@@ -263,3 +263,16 @@ test('streamChat → Anthropic own key: one whole answer', async () => {
   assert.deepEqual(got, ['whole answer']);
   assert.equal(out, 'whole answer');
 });
+
+test('a reasoning setting is passed to OpenRouter, streamed or not, and left out otherwise', async () => {
+  const bodies = [];
+  global.fetch = async (url, opts) => { bodies.push(JSON.parse(opts.body)); return sseResponse([delta('hi'), 'data: [DONE]']); };
+  await streamChat({ provider: 'openrouter', key: 'k', models: ['a'], reasoning: { enabled: false } },
+    { messages: [{ role: 'user', content: 'q' }] }, () => {});
+  assert.deepEqual(bodies[0].reasoning, { enabled: false });
+  const calls = stubFetch({ json: { choices: [{ message: { content: 'x' } }] } });
+  await callChat({ provider: 'openrouter', key: 'k', models: ['a'], reasoning: { enabled: false } }, { messages: [{ role: 'user', content: 'q' }] });
+  assert.deepEqual(calls[0].body.reasoning, { enabled: false });
+  await callChat({ provider: 'openrouter', key: 'k', models: ['a'] }, { messages: [{ role: 'user', content: 'q' }] });
+  assert.equal(calls[1].body.reasoning, undefined);
+});

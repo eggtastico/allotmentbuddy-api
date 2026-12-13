@@ -244,6 +244,11 @@ Guidelines:
   // The free models reason before answering, and that counts against the cap:
   // a two-paragraph reply took ~1,050 tokens in all, so 1000 cut it off.
   const args = { system: systemPrompt, messages, temperature: 0.7, maxTokens: 4000 };
+  // On the free models the chat skips its thinking step. With it, the first word
+  // took ~20s, long enough that people gave up; without it, about 1s. The
+  // briefing carries the facts it would have reasoned towards. A user's own key
+  // keeps whatever their model does.
+  if (!ai.byo) ai = { ...ai, reasoning: { enabled: false } };
 
   if (stream === true) {
     // NDJSON, one object per line: {"t":"..."} pieces, then {"done":true}, or

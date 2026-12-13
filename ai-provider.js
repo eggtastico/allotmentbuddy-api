@@ -89,6 +89,7 @@ async function chatOnce(ai, { system, messages, maxTokens = 4000, temperature })
     messages: system ? [{ role: 'system', content: system }, ...messages] : messages,
     ...(temperature != null ? { temperature } : {}),
     max_tokens: maxTokens,
+    ...(ai.reasoning ? { reasoning: ai.reasoning } : {}),
   });
   return data.choices?.[0]?.message?.content || '';
 }
@@ -187,6 +188,7 @@ async function streamOnce(ai, { system, messages, maxTokens = 4000, temperature 
         messages: system ? [{ role: 'system', content: system }, ...messages] : messages,
         ...(temperature != null ? { temperature } : {}),
         max_tokens: maxTokens,
+        ...(ai.reasoning ? { reasoning: ai.reasoning } : {}),
         stream: true,
       }),
     });
