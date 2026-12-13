@@ -43,7 +43,7 @@ async function postJson(url, headers, body) {
  *   { provider, key, model?, models? }  (models = OpenRouter fallback list)
  * `messages` is [{ role:'user'|'assistant', content:string }]. Returns the text.
  */
-async function callChat(ai, { system, messages, maxTokens = 4000, temperature }) {
+async function chatOnce(ai, { system, messages, maxTokens = 4000, temperature }) {
   if (ai.provider === 'anthropic') {
     const r = await postJson(`${ANTHROPIC_BASE}/messages`, { 'x-api-key': ai.key, 'anthropic-version': ANTHROPIC_VERSION }, {
       model: ai.model || ANTHROPIC_DEFAULT,
@@ -72,7 +72,7 @@ async function callChat(ai, { system, messages, maxTokens = 4000, temperature })
  * A vision completion: one text prompt plus one inline image.
  * `image` is { mediaType, base64Data }. Returns the text.
  */
-async function callVision(ai, { prompt, image, maxTokens = 4000 }) {
+async function visionOnce(ai, { prompt, image, maxTokens = 4000 }) {
   if (ai.provider === 'anthropic') {
     const r = await postJson(`${ANTHROPIC_BASE}/messages`, { 'x-api-key': ai.key, 'anthropic-version': ANTHROPIC_VERSION }, {
       model: ai.model || ANTHROPIC_DEFAULT,
@@ -104,6 +104,31 @@ async function callVision(ai, { prompt, image, maxTokens = 4000 }) {
   const data = await r.json();
   return data.choices?.[0]?.message?.content || '';
 }
+
+// Free models are often briefly rate-limited upstream, or a reasoning model
+// spends its whole budget thinking and returns nothing. When the config names a
+// fallback (the free pool does: OpenRouter's free-model router, which draws on
+// every free model, not just our list), wait a moment and try that once.
+const RETRYABLE = new Set([429, 502, 503, 504]);
+const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+async function withFallback(once, ai, args) {
+  let result;
+  try {
+    result = await once(ai, args);
+  } catch (err) {
+    if (!ai.fallbackModel || !RETRYABLE.has(err.status)) throw err;
+    await pause(1500);
+    return once({ ...ai, model: ai.fallbackModel, models: undefined }, args);
+  }
+  if (!result && ai.fallbackModel) return once({ ...ai, model: ai.fallbackModel, models: undefined }, args);
+  return result;
+}
+
+/** A chat completion, with one fallback attempt when the config allows it. */
+const callChat = (ai, args) => withFallback(chatOnce, ai, args);
+/** A vision completion, with one fallback attempt when the config allows it. */
+const callVision = (ai, args) => withFallback(visionOnce, ai, args);
 
 /** Translate a provider error into an Express response. */
 function sendAiError(res, err) {

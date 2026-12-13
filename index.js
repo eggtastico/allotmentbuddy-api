@@ -55,7 +55,9 @@ function resolveAi(req, kind) {
     // Their key. For OpenRouter with no model override, fall back to the free list.
     return { byo: true, provider: byo.provider, key: byo.key, model: byo.model, models: byo.provider === 'openrouter' ? models : undefined };
   }
-  return { byo: false, provider: 'openrouter', key: OPENROUTER_API_KEY, models };
+  // The shared pool falls back to OpenRouter's free-model router when our list
+  // is busy (see withFallback in ai-provider.js).
+  return { byo: false, provider: 'openrouter', key: OPENROUTER_API_KEY, models, fallbackModel: 'openrouter/free' };
 }
 
 // ── Health check ──────────────────────────────────────────────────────────

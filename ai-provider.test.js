@@ -83,6 +83,51 @@ test('callVision → OpenRouter sends a data URL; Anthropic sends a base64 sourc
   assert.deepEqual(content[1].source, { type: 'base64', media_type: 'image/png', data: 'AAAA' });
 });
 
+// A fetch stub that answers each call from a list of canned responses in turn.
+function stubSequence(responses) {
+  const calls = [];
+  global.fetch = async (url, opts) => {
+    const r = responses[Math.min(calls.length, responses.length - 1)];
+    calls.push({ url, body: JSON.parse(opts.body) });
+    return { ok: r.ok !== false, status: r.status || 200, json: async () => r.json, text: async () => JSON.stringify(r.json || {}) };
+  };
+  return calls;
+}
+
+test('a busy free pool retries once on the fallback router', async () => {
+  const calls = stubSequence([
+    { ok: false, status: 429, json: { error: { message: 'rate-limited upstream' } } },
+    { json: { choices: [{ message: { content: 'from the router' } }] } },
+  ]);
+  const out = await callChat({ provider: 'openrouter', key: 'k', models: ['a', 'b'], fallbackModel: 'openrouter/free' },
+    { messages: [{ role: 'user', content: 'q' }] });
+  assert.equal(out, 'from the router');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0].body.models, ['a', 'b']);
+  assert.equal(calls[1].body.model, 'openrouter/free');
+  assert.equal(calls[1].body.models, undefined);
+});
+
+test('an empty answer also falls back; a bad request and a BYO config do not', async () => {
+  let calls = stubSequence([
+    { json: { choices: [{ message: { content: '' } }] } },
+    { json: { choices: [{ message: { content: 'second try' } }] } },
+  ]);
+  assert.equal(await callChat({ provider: 'openrouter', key: 'k', models: ['a'], fallbackModel: 'openrouter/free' },
+    { messages: [{ role: 'user', content: 'q' }] }), 'second try');
+  assert.equal(calls.length, 2);
+
+  calls = stubSequence([{ ok: false, status: 400, json: { error: { message: 'bad' } } }]);
+  await assert.rejects(() => callChat({ provider: 'openrouter', key: 'k', models: ['a'], fallbackModel: 'openrouter/free' },
+    { messages: [{ role: 'user', content: 'q' }] }));
+  assert.equal(calls.length, 1);
+
+  calls = stubSequence([{ ok: false, status: 429, json: {} }]);
+  await assert.rejects(() => callChat({ provider: 'openrouter', key: 'theirs', model: 'm', byo: true },
+    { messages: [{ role: 'user', content: 'q' }] }));
+  assert.equal(calls.length, 1);
+});
+
 test('a non-ok response throws with the status, and sendAiError maps it', async () => {
   stubFetch({ ok: false, status: 401, json: { error: { message: 'bad key' } } });
   await assert.rejects(
