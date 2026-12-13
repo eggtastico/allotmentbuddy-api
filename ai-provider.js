@@ -72,6 +72,20 @@ async function post(ai, url, headers, body) {
  *   { provider, key, model?, models? }  (models = OpenRouter fallback list)
  * `messages` is [{ role:'user'|'assistant', content:string }]. Returns the text.
  */
+/**
+ * Message content in Anthropic's shape. Plain text passes through. A message
+ * with a photo comes in OpenRouter's shape (text plus image_url with a data URL)
+ * and becomes text plus a base64 image block.
+ */
+function toAnthropicContent(content) {
+  if (!Array.isArray(content)) return content;
+  return content.map((part) => {
+    if (part.type !== 'image_url') return part;
+    const m = /^data:([^;]+);base64,(.+)$/.exec(part.image_url?.url || '');
+    return m ? { type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } } : { type: 'text', text: '(image omitted)' };
+  });
+}
+
 async function chatOnce(ai, { system, messages, maxTokens = 4000, temperature }) {
   if (ai.provider === 'anthropic') {
     const data = await post(ai, `${ANTHROPIC_BASE}/messages`, { 'x-api-key': ai.key, 'anthropic-version': ANTHROPIC_VERSION }, {
@@ -79,7 +93,7 @@ async function chatOnce(ai, { system, messages, maxTokens = 4000, temperature })
       max_tokens: maxTokens,
       ...(system ? { system } : {}),
       ...(temperature != null ? { temperature } : {}),
-      messages: messages.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content })),
+      messages: messages.map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', content: toAnthropicContent(m.content) })),
     });
     return (data.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('') || '';
   }

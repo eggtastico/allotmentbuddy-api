@@ -166,7 +166,7 @@ app.post('/api/byo-test', requireAuth, async (req, res) => {
 
 // ── Garden AI chat ─────────────────────────────────────────────────────────
 app.post('/api/garden-ai', requireAuth, spendAi, async (req, res) => {
-  const { messages, context, plot, extras, stream, intent } = req.body;
+  const { messages, context, plot, extras, stream, intent, image } = req.body;
   if (!Array.isArray(messages) || messages.length === 0) {
     return res.status(400).json({ error: 'No messages provided.' });
   }
@@ -239,17 +239,38 @@ THE GARDENER TAPPED "PLAN MY WEEK". Reply with:
 - Then a numbered list of 4–8 jobs for the next 7 days, most important first. Each item: the job in bold, which bed or crop, and the best day given the forecast. Draw on their beds, the app's jobs and alerts, this month's guide, their seed packets (anything to sow now) and their logged problems.
 - Nothing else: no preamble, no sign-off.` : ''}`;
 
+  // A photo with the latest message ("what's wrong with this courgette?") goes
+  // to the vision models, alongside the same plot briefing.
+  let photo = null;
+  if (image) {
+    photo = decodeInlineImage(image);
+    if (photo.error) return res.status(400).json({ error: photo.error });
+  }
+  let modelMessages = messages;
+  if (photo) {
+    const lastUser = messages.map((m) => m.role).lastIndexOf('user');
+    modelMessages = messages.map((m, i) => (i !== lastUser ? m : {
+      role: 'user',
+      content: [
+        { type: 'text', text: `${m.content}\n\n(Photo attached: look at it closely before answering.)` },
+        { type: 'image_url', image_url: { url: `data:${photo.mediaType};base64,${photo.base64Data}` } },
+      ],
+    }));
+  }
+
   let ai;
   try {
-    ai = resolveAi(req, 'chat');
+    ai = resolveAi(req, photo ? 'vision' : 'chat');
   } catch (err) {
     if (err.status) return sendAiError(res, err);
     return res.status(500).json({ error: err.message || 'AI request failed.' });
   }
-  console.log(`[garden-ai] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}, ${messages.length} messages${briefing ? ', plot briefing' : ''}${stream ? ', streamed' : ''}`);
+  console.log(`[garden-ai] ${ai.byo ? ai.provider + ' (own key)' : 'free pool'}, ${messages.length} messages${briefing ? ', plot briefing' : ''}${photo ? ', photo' : ''}${stream ? ', streamed' : ''}`);
   // The free models reason before answering, and that counts against the cap:
   // a two-paragraph reply took ~1,050 tokens in all, so 1000 cut it off.
-  const args = { system: systemPrompt, messages, temperature: 0.7, maxTokens: 4000 };
+  const args = { system: systemPrompt + (photo ? `
+
+THE GARDENER HAS SENT A PHOTO with their latest message. Say briefly what you can see first. If it shows a plant problem, give the most likely cause and how sure you are, checking COMMON PROBLEMS TO WATCH and their logged problems first, then what to do, organic-first. Relate it to their beds and crops where you can. If the photo is too unclear to judge, say what a clearer one would need to show.` : ''), messages: modelMessages, temperature: 0.7, maxTokens: 4000 };
   // On the free models the chat skips its thinking step. With it, the first word
   // took ~20s, long enough that people gave up; without it, about 1s. The
   // briefing carries the facts it would have reasoned towards. A user's own key

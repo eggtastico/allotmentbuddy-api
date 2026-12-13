@@ -276,3 +276,16 @@ test('a reasoning setting is passed to OpenRouter, streamed or not, and left out
   await callChat({ provider: 'openrouter', key: 'k', models: ['a'] }, { messages: [{ role: 'user', content: 'q' }] });
   assert.equal(calls[1].body.reasoning, undefined);
 });
+
+test('a photo in a message reaches Anthropic as an image block, and OpenRouter unchanged', async () => {
+  const content = [{ type: 'text', text: 'What is this?' }, { type: 'image_url', image_url: { url: 'data:image/jpeg;base64,/9j/AAA=' } }];
+  const calls = stubFetch({ json: { content: [{ type: 'text', text: 'Blight' }] } });
+  await callChat({ provider: 'anthropic', key: 'ak', model: 'm' }, { messages: [{ role: 'user', content }] });
+  assert.deepEqual(calls[0].body.messages[0].content, [
+    { type: 'text', text: 'What is this?' },
+    { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: '/9j/AAA=' } },
+  ]);
+  const or = stubFetch({ json: { choices: [{ message: { content: 'Blight' } }] } });
+  await callChat({ provider: 'openrouter', key: 'k', models: ['v'] }, { messages: [{ role: 'user', content }] });
+  assert.deepEqual(or[0].body.messages[0].content, content);
+});
