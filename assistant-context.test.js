@@ -70,3 +70,14 @@ test('an empty plot and missing extras still give a sensible briefing', () => {
   assert.doesNotMatch(text, /CROP REFERENCE/);
   assert.equal(monthDay('11-05'), '5 Nov');
 });
+
+test("the month-by-month guide is included when the app sends it", () => {
+  const text = buildBriefing({
+    plot: { name: 'Plot', settings: {}, beds: [], plants: [] },
+    extras: { monthGuide: { name: 'December', summary: 'Winter brassicas at their peak.', jobs: ['Pull leeks and roots', 'Prune apple and pear trees'] } },
+    question: '',
+  }, cat, now);
+  assert.match(text, /THIS MONTH ON THE PLOT — December/);
+  assert.match(text, /Winter brassicas at their peak\./);
+  assert.match(text, /Typical jobs this month: Pull leeks and roots; Prune apple and pear trees/);
+});

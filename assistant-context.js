@@ -104,6 +104,17 @@ function buildBriefing({ plot, extras = {}, question = '' }, cat, now = Date.now
   const alerts = list(extras.alerts, 6).map((a) => clip(a, 110));
   if (alerts.length) lines.push(`TODAY'S ALERTS: ${alerts.join('; ')}`);
 
+  // Allotment Buddy's month-by-month guide — the general rhythm of a UK plot this
+  // month. Check this first for seasonal advice, then tailor it to the beds above.
+  const mg = extras.monthGuide;
+  if (mg && (mg.summary || (Array.isArray(mg.jobs) && mg.jobs.length))) {
+    lines.push('');
+    lines.push(`THIS MONTH ON THE PLOT — ${mg.name || ''} (Allotment Buddy's month-by-month guide; check this first):`.trim());
+    if (mg.summary) lines.push(clip(mg.summary, 240));
+    const mj = list(mg.jobs, 10).map((t) => clip(t, 120));
+    if (mj.length) lines.push(`Typical jobs this month: ${mj.join('; ')}`);
+  }
+
   // Grounding: crops in the plot first, then any named in the question.
   const ids = new Set();
   const ref = [];
