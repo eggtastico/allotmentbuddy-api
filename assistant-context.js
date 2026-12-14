@@ -78,19 +78,27 @@ function referenceLine(rec) {
 // What they've got and what has happened: seed packets, what each bed grew in
 // past seasons, harvests, problems and journal notes. Lets the assistant answer
 // "what can I sow from what I've got?" or "why did the beans do badly?".
-// A tender crop "planted" outdoors between the first autumn frost and the last
-// spring frost can't really be growing there: people lay out next season's
-// beds over the winter, and the app dates each planting the day it's placed.
-// Said plainly in the briefing, or the model plans watering and bean poles
-// for December. Frost dates are "MM-DD"; without them, a typical UK window.
+// A tender crop "planted" outdoors well before the last frost can't really be
+// growing there: people lay out next season's beds over the winter, and the app
+// dates each planting the day it's placed. Said plainly in the briefing, or the
+// model plans watering and bean poles for December. Placed within six weeks of
+// the last frost it may really be out early, so it's taken at its word, as the
+// app does (lib/tasks plantingStart). Frost dates are "MM-DD"; without them, the
+// app's own fallback.
 const UNDER_COVER = /greenhouse|polytunnel|poly-tunnel|cold ?frame|cloche|conservatory|windowsill|indoors?/i;
-function plannedNotGrowing(rec, plantedIso, bedName, frost) {
+const PLAN_AHEAD_DAYS = 42;
+function plannedNotGrowing(rec, plantedIso, bedName, frost, coveredBeds = new Set()) {
   if (!rec || !plantedIso || !['tender', 'half-hardy'].includes(rec.frostHardiness)) return false;
-  if (UNDER_COVER.test(bedName || '')) return false;
+  if (UNDER_COVER.test(bedName || '') || coveredBeds.has(bedName)) return false;
+  const last = (frost && frost.last) || '04-17';
+  const first = (frost && frost.first) || '11-05';
   const md = plantedIso.slice(5, 10);
-  const last = (frost && frost.last) || '04-15';
-  const first = (frost && frost.first) || '10-31';
-  return md < last || md > first;
+  if (!(md < last || md > first)) return false; // placed outside the frost season
+  const placed = Date.parse(`${plantedIso.slice(0, 10)}T00:00:00Z`);
+  const y = Number(plantedIso.slice(0, 4));
+  let lastFrost = Date.parse(`${y}-${last}T00:00:00Z`);
+  if (lastFrost < placed) lastFrost = Date.parse(`${y + 1}-${last}T00:00:00Z`);
+  return (lastFrost - placed) / 86400000 > PLAN_AHEAD_DAYS;
 }
 
 const DAY_MS = 86400000;
@@ -198,10 +206,12 @@ function buildBriefing({ plot, extras = {}, question = '' }, cat, now = Date.now
   lines.push('BEDS AND CROPS:');
   if (!p.beds.length) lines.push('- (nothing planted yet)');
   const byName = new Map([...cat.values()].map((r) => [r.name, r]));
+  // Beds the app marks as under glass or a cover (their names may not say so).
+  const coveredBeds = new Set((Array.isArray(plot.beds) ? plot.beds : []).filter((b) => b && b.coverType && b.coverType !== 'outdoor').map((b) => b.name).filter(Boolean));
   let planned = false;
   for (const b of p.beds.slice(0, 40)) {
     const crops = b.crops.map((c) => {
-      if (plannedNotGrowing(byName.get(c.crop), c.plantedFrom, b.bed, extras.frost)) {
+      if (plannedNotGrowing(byName.get(c.crop), c.plantedFrom, b.bed, extras.frost, coveredBeds)) {
         planned = true;
         return `${c.crop} ×${c.quantity} (placed ${c.plantedFrom}, in the frost season and not frost-hardy: PLANNED FOR NEXT SEASON, not growing yet)`;
       }

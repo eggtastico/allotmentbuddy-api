@@ -178,3 +178,10 @@ test('sowings that failed to come up are in the briefing; ones that came up are 
   assert.doesNotMatch(text, /beetroot sown/);
   assert.doesNotMatch(buildBriefing({ plot }, cat, now), /SOWINGS THAT STRUGGLED/);
 });
+
+test('a tender crop put out a few weeks early, or in a bed marked as covered, is taken as growing', () => {
+  const april = { ...plot, plants: [{ id: 'p1', plantId: 'tomato', x: 1, y: 1, quantity: 3, plantedAt: '2027-04-01T09:00:00Z', stage: 'seedling' }] };
+  assert.doesNotMatch(buildBriefing({ plot: april, extras: { frost: { last: '04-17', first: '10-28' } } }, cat, Date.parse('2027-04-05T10:00:00Z')), /PLANNED/);
+  const covered = { ...plot, beds: [{ ...plot.beds[0], coverType: 'polytunnel' }], plants: [{ ...plot.plants[0], plantedAt: '2026-12-13T09:00:00Z' }] };
+  assert.doesNotMatch(buildBriefing({ plot: covered }, cat, now), /PLANNED/);
+});
