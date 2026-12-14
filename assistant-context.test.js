@@ -140,3 +140,27 @@ test('no records, no record sections', () => {
   const text = buildBriefing({ plot, extras: {}, question: '' }, cat, now);
   assert.doesNotMatch(text, /SEED PACKETS|PAST SEASONS|HARVESTS LOGGED|PROBLEMS THEY LOGGED|JOURNAL/);
 });
+
+test('a tender crop placed outdoors in winter is briefed as next season’s plan, not a growing crop', () => {
+  const winter = {
+    ...plot,
+    beds: [
+      { id: 'b1', name: 'Tomatoes', x: 0, y: 0, widthCells: 4, heightCells: 2 },
+      { id: 'b2', name: 'Greenhouse bed', x: 6, y: 0, widthCells: 2, heightCells: 2 },
+      { id: 'b3', name: 'Beans', x: 0, y: 4, widthCells: 4, heightCells: 2 },
+    ],
+    plants: [
+      { id: 'p1', plantId: 'tomato', x: 1, y: 1, quantity: 3, plantedAt: '2026-12-13T09:00:00Z', stage: 'growing' },
+      { id: 'p2', plantId: 'tomato', x: 7, y: 1, quantity: 1, plantedAt: '2026-12-13T09:00:00Z', stage: 'growing' },
+      { id: 'p3', plantId: 'broad-bean', x: 1, y: 5, quantity: 6, plantedAt: '2026-11-20T09:00:00Z', stage: 'growing' },
+    ],
+  };
+  const text = buildBriefing({ plot: winter, extras: { frost: { last: '04-17', first: '10-28' } } }, cat, now);
+  assert.match(text, /- Tomatoes: Tomato ×3 \(placed 2026-12-13, .*PLANNED FOR NEXT SEASON/);
+  assert.doesNotMatch(text, /- Greenhouse bed: .*PLANNED/, 'under cover it may well be growing');
+  assert.doesNotMatch(text, /- Beans: .*PLANNED/, 'broad beans are hardy and sown in autumn');
+  assert.match(text, /NOTE: crops marked PLANNED FOR NEXT SEASON/);
+
+  const summer = buildBriefing({ plot }, cat, now);
+  assert.doesNotMatch(summer, /PLANNED FOR NEXT SEASON/, 'planted in August, it is a real crop');
+});

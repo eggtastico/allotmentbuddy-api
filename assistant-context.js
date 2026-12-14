@@ -78,6 +78,21 @@ function referenceLine(rec) {
 // What they've got and what has happened: seed packets, what each bed grew in
 // past seasons, harvests, problems and journal notes. Lets the assistant answer
 // "what can I sow from what I've got?" or "why did the beans do badly?".
+// A tender crop "planted" outdoors between the first autumn frost and the last
+// spring frost can't really be growing there: people lay out next season's
+// beds over the winter, and the app dates each planting the day it's placed.
+// Said plainly in the briefing, or the model plans watering and bean poles
+// for December. Frost dates are "MM-DD"; without them, a typical UK window.
+const UNDER_COVER = /greenhouse|polytunnel|poly-tunnel|cold ?frame|cloche|conservatory|windowsill|indoors?/i;
+function plannedNotGrowing(rec, plantedIso, bedName, frost) {
+  if (!rec || !plantedIso || !['tender', 'half-hardy'].includes(rec.frostHardiness)) return false;
+  if (UNDER_COVER.test(bedName || '')) return false;
+  const md = plantedIso.slice(5, 10);
+  const last = (frost && frost.last) || '04-15';
+  const first = (frost && frost.first) || '10-31';
+  return md < last || md > first;
+}
+
 const DAY_MS = 86400000;
 const pretty = (g) => String(g || '').replace(/[-_]/g, ' ');
 
@@ -172,9 +187,20 @@ function buildBriefing({ plot, extras = {}, question = '' }, cat, now = Date.now
 
   lines.push('BEDS AND CROPS:');
   if (!p.beds.length) lines.push('- (nothing planted yet)');
+  const byName = new Map([...cat.values()].map((r) => [r.name, r]));
+  let planned = false;
   for (const b of p.beds.slice(0, 40)) {
-    const crops = b.crops.map((c) => `${c.crop} ×${c.quantity} (${c.status}${c.plantedFrom ? `, in since ${c.plantedFrom}` : ''})`);
+    const crops = b.crops.map((c) => {
+      if (plannedNotGrowing(byName.get(c.crop), c.plantedFrom, b.bed, extras.frost)) {
+        planned = true;
+        return `${c.crop} ×${c.quantity} (placed ${c.plantedFrom}, in the frost season and not frost-hardy: PLANNED FOR NEXT SEASON, not growing yet)`;
+      }
+      return `${c.crop} ×${c.quantity} (${c.status}${c.plantedFrom ? `, in since ${c.plantedFrom}` : ''})`;
+    });
     lines.push(`- ${clip(b.bed, 50)}: ${crops.join(', ')}`);
+  }
+  if (planned) {
+    lines.push('NOTE: crops marked PLANNED FOR NEXT SEASON are a layout for the coming year, not plants in the ground. Give no care jobs for them (watering in, supports, feeding, pest checks) and ignore app jobs about them. If useful, say when they can really be sown or go out, from the sowing months in the crop reference below; never suggest sowing them earlier than that.');
   }
   if (s.readyToHarvest.length) lines.push(`LIKELY READY TO HARVEST: ${s.readyToHarvest.join(', ')}`);
 
@@ -228,4 +254,4 @@ function buildBriefing({ plot, extras = {}, question = '' }, cat, now = Date.now
   return lines.join('\n');
 }
 
-module.exports = { buildBriefing, cropsMentioned, referenceLine, monthDay };
+module.exports = { buildBriefing, cropsMentioned, referenceLine, monthDay, plannedNotGrowing };
