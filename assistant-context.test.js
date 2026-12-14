@@ -164,3 +164,17 @@ test('a tender crop placed outdoors in winter is briefed as next season’s plan
   const summer = buildBriefing({ plot }, cat, now);
   assert.doesNotMatch(summer, /PLANNED FOR NEXT SEASON/, 'planted in August, it is a real crop');
 });
+
+test('sowings that failed to come up are in the briefing; ones that came up are not', () => {
+  const withGerm = { ...plot, settings: { ...plot.settings, germination: [
+    { plantId: 'parsnip', sown: '2026-04-02', result: 'none', at: '2026-05-10T10:00:00Z', placedIds: ['a'] },
+    { plantId: 'carrot', sown: '2026-04-02', result: 'patchy', at: '2026-05-01T10:00:00Z', placedIds: ['b'] },
+    { plantId: 'beetroot', sown: '2026-04-02', result: 'up', at: '2026-04-20T10:00:00Z', placedIds: ['c'] },
+  ] } };
+  const text = buildBriefing({ plot: withGerm }, cat, now);
+  assert.match(text, /SOWINGS THAT STRUGGLED \(2 of the last 3 they answered about\):/);
+  assert.match(text, /- parsnip sown 2026-04-02: did not come up/);
+  assert.match(text, /- carrot sown 2026-04-02: came up patchy/);
+  assert.doesNotMatch(text, /beetroot sown/);
+  assert.doesNotMatch(buildBriefing({ plot }, cat, now), /SOWINGS THAT STRUGGLED/);
+});

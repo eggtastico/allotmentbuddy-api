@@ -113,6 +113,16 @@ function recordLines(plot, records, now) {
     }
   }
 
+  // Answers to the app's "did they come up?": the failures, so advice can allow for a crop
+  // that struggles here (old seed, cold soil, slugs) rather than assume it will come up.
+  const germ = Array.isArray(plot.settings && plot.settings.germination) ? plot.settings.germination : [];
+  const failed = germ.filter((g) => g && (g.result === 'none' || g.result === 'patchy')).slice(0, 8);
+  if (failed.length) {
+    out.push('');
+    out.push(`SOWINGS THAT STRUGGLED (${failed.length} of the last ${Math.min(germ.length, 200)} they answered about):`);
+    for (const g of failed) out.push(`- ${pretty(g.plantId)} sown ${clip(g.sown, 10)}: ${g.result === 'none' ? 'did not come up' : 'came up patchy'}`);
+  }
+
   const past = [];
   for (const b of Array.isArray(plot.beds) ? plot.beds : []) {
     const h = Array.isArray(b.rotationHistory) ? b.rotationHistory : [];
